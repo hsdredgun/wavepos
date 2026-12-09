@@ -20,41 +20,6 @@ func TestSatsFor(t *testing.T) {
 	}
 }
 
-func TestSplitCents(t *testing.T) {
-	const price = 116279 // fiat per BTC
-	const limit = 45000  // sats per part
-
-	tests := []struct {
-		total     int64
-		wantParts int
-	}{
-		{25, 1},     // tiny
-		{5000, 1},   // ~43k sats fits in one
-		{15000, 3},  // ~129k sats
-		{20000, 4},  // ~172k sats
-		{100000, 20}, // the max bill
-	}
-	for _, tt := range tests {
-		parts := splitCents(tt.total, price, limit)
-		if len(parts) != tt.wantParts {
-			t.Errorf("splitCents(%d): %d parts, want %d", tt.total, len(parts), tt.wantParts)
-		}
-		var sum int64
-		for i, p := range parts {
-			sum += p
-			if s := satsFor(p, price); s > limit {
-				t.Errorf("splitCents(%d): part %d is %d sats, over %d", tt.total, i, s, limit)
-			}
-			if d := p - parts[0]; d < -1 || d > 1 {
-				t.Errorf("splitCents(%d): parts %v aren't equal to the cent", tt.total, parts)
-			}
-		}
-		if sum != tt.total {
-			t.Errorf("splitCents(%d): parts sum to %d", tt.total, sum)
-		}
-	}
-}
-
 func TestSettle(t *testing.T) {
 	s := &server{rate: &rateCache{currency: "AUD"}, bills: map[string]*bill{}}
 	b := &bill{id: "b", total: 300, parts: []int64{100, 100, 100},
@@ -97,5 +62,16 @@ func TestSettle(t *testing.T) {
 	}
 	if b2.state != "paid" || b2.paidC != 100 {
 		t.Fatalf("full pay: state %s paid %d", b2.state, b2.paidC)
+	}
+
+	// A payment Spark couldn't claim isn't counted but raises a notice.
+	b3 := &bill{id: "d", parts: []int64{70}, paid: make([]bool, 1), state: "open"}
+	stuck := &invoice{part: 0, cents: 70}
+	b3.invoices = []*invoice{stuck}
+	before := len(s.notices)
+	s.settle(b3, stuck, "stuck")
+	if !stuck.failed || b3.paidC != 0 || b3.state != "open" || len(s.notices) != before+1 {
+		t.Fatalf("stuck: failed %v paid %d state %s notices %v",
+			stuck.failed, b3.paidC, b3.state, s.notices)
 	}
 }

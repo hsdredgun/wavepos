@@ -60,6 +60,22 @@
   .alert button { flex: none; padding: 8px 14px; border: 0; border-radius: 8px;
     background: #fff; color: var(--bad); font-weight: 700; font-size: 15px; }
   #paid-extra { color: #fff; font-weight: 700; font-size: 20px; text-align: center; }
+
+  /* Tip screen */
+  #tip-sale, #ctip-amount { font-size: clamp(44px, 9vw, 72px); font-weight: 700;
+    font-variant-numeric: tabular-nums; }
+  .tipgrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px;
+    width: min(100%, 460px); }
+  .tipgrid button { min-height: clamp(84px, 13vh, 120px); border: 0; border-radius: 14px;
+    background: var(--key); color: var(--text); display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 4px; }
+  .tipgrid button:active { background: var(--key-hi); }
+  .tipgrid .pct { font-size: 32px; font-weight: 700; }
+  .tipgrid .amt { font-size: 17px; color: var(--muted); }
+  .tipgrid .wide { grid-column: span 3; min-height: 64px; flex-direction: row; gap: 10px; }
+  .tipgrid .wide .pct { font-size: 24px; }
+  .tipgrid .none { background: var(--accent); color: #111; }
+  .tipgrid .none .pct { font-size: 26px; }
 </style>
 </head>
 <body>
@@ -80,8 +96,29 @@
   <div id="err"></div>
 </section>
 
+<section class="screen" id="tip">
+  <div class="sub">Would you like to add a tip?</div>
+  <div id="tip-sale"></div>
+  <div class="tipgrid" id="tip-opts"></div>
+  <button class="big ghost" id="tip-back">Back</button>
+</section>
+
+<section class="screen" id="tipcustom">
+  <div class="sub">Custom tip</div>
+  <div id="ctip-amount">$0.00</div>
+  <div class="sub" id="ctip-total"></div>
+  <div class="keys" id="ctip-keys">
+    <button data-k="1">1</button><button data-k="2">2</button><button data-k="3">3</button>
+    <button data-k="4">4</button><button data-k="5">5</button><button data-k="6">6</button>
+    <button data-k="7">7</button><button data-k="8">8</button><button data-k="9">9</button>
+    <button data-k="C" class="fn">C</button><button data-k="0">0</button>
+    <button data-k="B" class="fn">&#9003;</button>
+  </div>
+  <button class="big" id="ctip-ok">Add tip</button>
+  <button class="big ghost" id="ctip-back">Back</button>
+</section>
+
 <section class="screen" id="invoice">
-  <div class="notice" id="inv-notice"></div>
   <div class="sub" id="inv-part"></div>
   <div id="inv-amount"></div>
   <div class="sub" id="inv-sats"></div>
@@ -103,7 +140,10 @@
 // The server owns each bill: it splits it, creates every QR and watches every
 // QR it ever made. This page only shows what the server reports, so a reload
 // or a sleeping tablet resumes the bill where it was.
-let cents = 0, rate = 0, currency = 'AUD', maxInvoiceSats = 50000, busy = false;
+let cents = 0, rate = 0, currency = 'AUD', busy = false;
+// tips are the percentages offered after Charge; empty turns the tip screen
+// off. tipCents is the custom tip being typed.
+let tips = [], tipCents = 0;
 let bill = null, invoice = '';
 // pollGen identifies the current poll. Bumping it abandons the old one,
 // including a request still in flight.
@@ -161,7 +201,7 @@ async function loadRate() {
     const j = await api('/api/rate');
     rate = j.btc_price;
     currency = j.currency || currency;
-    maxInvoiceSats = j.max_invoice_sats || maxInvoiceSats;
+    tips = j.tips || [];
     renderNotices(j.notices);
   } catch (e) {}
   render();
@@ -177,19 +217,69 @@ document.querySelector('.keys').addEventListener('click', e => {
   render();
 });
 
-$('charge').addEventListener('click', async () => {
+$('charge').addEventListener('click', () => {
+  if (tips.length) showTip();
+  else startBill(0);
+});
+
+// startBill asks the server for a bill of the keyed amount plus tip.
+async function startBill(tip) {
   busy = true; render();
   try {
-    const v = await api('/api/bill/new', { cents });
+    const v = await api('/api/bill/new', { cents, tip_cents: tip });
     saveBill(v.id);
     showBill(v);
     startPoll(v.id);
   } catch (e) {
+    show('keypad');
     $('err').textContent = e.message;
   } finally {
     busy = false; render();
   }
+}
+
+// showTip offers No tip, each percentage and Custom.
+function showTip() {
+  $('tip-sale').textContent = fmt(cents);
+  const box = $('tip-opts');
+  box.replaceChildren();
+  const button = (big, small, cls, onclick) => {
+    const b = document.createElement('button');
+    if (cls) b.className = cls;
+    const p = document.createElement('span'); p.className = 'pct'; p.textContent = big;
+    b.append(p);
+    if (small) {
+      const a = document.createElement('span'); a.className = 'amt'; a.textContent = small;
+      b.append(a);
+    }
+    b.addEventListener('click', () => { if (!busy) onclick(); });
+    box.append(b);
+  };
+  for (const pct of tips) {
+    const t = Math.round(cents * pct / 100);
+    button(pct + '%', fmt(t), '', () => startBill(t));
+  }
+  button('Custom', '', 'wide', () => { tipCents = 0; renderCustom(); show('tipcustom'); });
+  button('No tip', '', 'wide none', () => startBill(0));
+  show('tip');
+}
+
+function renderCustom() {
+  $('ctip-amount').textContent = fmt(tipCents);
+  $('ctip-total').textContent = 'Total ' + fmt(cents + tipCents);
+}
+
+$('ctip-keys').addEventListener('click', e => {
+  const k = e.target.dataset.k;
+  if (!k) return;
+  if (k === 'C') tipCents = 0;
+  else if (k === 'B') tipCents = Math.floor(tipCents / 10);
+  else if (tipCents < 1e6) tipCents = tipCents * 10 + Number(k);
+  renderCustom();
 });
+$('ctip-ok').addEventListener('click', () => { if (!busy) startBill(tipCents); });
+$('ctip-back').addEventListener('click', () => show('tip'));
+$('tip-back').addEventListener('click', () => show('keypad'));
 
 // showBill draws the invoice or paid screen from the server's view of a bill.
 function showBill(v) {
@@ -197,7 +287,8 @@ function showBill(v) {
   renderNotices(v.notices);
   if (v.state === 'paid') {
     stopPoll(); clearBill();
-    $('paid-amount').textContent = fmt(v.total_cents) + ' ' + currency;
+    $('paid-amount').textContent = fmt(v.total_cents) + ' ' + currency +
+      (v.tip_cents ? ` · incl. ${fmt(v.tip_cents)} tip` : '');
     $('paid-extra').textContent = v.extra_cents
       ? `Customer overpaid ${fmt(v.extra_cents)}. Refund them.` : '';
     show('paid');
@@ -209,16 +300,12 @@ function showBill(v) {
   }
 
   const split = v.parts > 1;
-  $('inv-notice').classList.toggle('on', split);
-  $('inv-notice').textContent = split
-    ? `This POS uses the latest Lightning network system. It's a beta ` +
-      `version and can only accept ${maxInvoiceSats.toLocaleString()} sats ` +
-      `per payment, so your bill is split into ${v.parts} payments. Sorry!`
-    : '';
   $('inv-part').textContent = split
     ? `Payment ${v.part} of ${v.parts}` +
       (v.paid_cents ? ` · ${fmt(v.paid_cents)} paid so far` : '')
-    : '';
+    : v.tip_cents
+      ? `${fmt(v.total_cents - v.tip_cents)} + ${fmt(v.tip_cents)} tip`
+      : '';
 
   const c = v.current;
   $('qr').hidden = !c;

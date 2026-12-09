@@ -1,0 +1,24 @@
+[Unit]
+Description=Spark wallet helper for WavePos
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/opt/spark-helper
+Environment=SPARK_MNEMONIC_FILE=/root/.spark-pos/mnemonic
+# Optional daily sweep to an on-chain address, see README:
+#Environment=SWEEP_ADDRESS=bc1q...
+#Environment=SWEEP_THRESHOLD_FIAT=500
+#Environment=SWEEP_CURRENCY=AUD
+#Environment=SWEEP_MAX_FEE_PPM=1000
+#Environment=SWEEP_AT=03:00
+#Environment=TZ=Europe/London
+# Optional paying of invoices from the dashboard, see README:
+#Environment=PAY_MAX_SATS=300000
+#Environment=PAY_DAILY_SATS=500000
+ExecStart=/usr/bin/env node /opt/spark-helper/spark-helper.mjs
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

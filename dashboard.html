@@ -1,0 +1,607 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WavePos dashboard</title>
+<link rel="icon" type="image/png" href="/icon.png">
+<link rel="apple-touch-icon" href="/icon.png">
+<style>
+  :root {
+    --bg: #111418; --panel: #1b2027; --line: #2a313b; --text: #f2f4f7;
+    --muted: #8a94a3; --accent: #f7931a; --ok: #1fb46a; --bad: #d9443a;
+    --warn: #e0a526;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font-family: -apple-system, system-ui, sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 20px 16px 40px; }
+  header { display: flex; align-items: center; justify-content: space-between;
+    gap: 12px; margin-bottom: 18px; }
+  h1 { font-size: 22px; margin: 0; }
+  header a { color: var(--muted); text-decoration: none; font-size: 15px;
+    padding: 8px 12px; border-radius: 10px; background: var(--panel); }
+  #updated { color: var(--muted); font-size: 13px; }
+
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 12px; margin-bottom: 22px; }
+  .tile { background: var(--panel); border-radius: 14px; padding: 16px; }
+  .tile .label { color: var(--muted); font-size: 13px; text-transform: uppercase;
+    letter-spacing: .04em; }
+  .tile .value { font-size: 26px; font-weight: 700; margin-top: 6px;
+    font-variant-numeric: tabular-nums; }
+  .tile .sub { color: var(--muted); font-size: 14px; margin-top: 4px;
+    font-variant-numeric: tabular-nums; }
+  .bar { height: 8px; border-radius: 4px; background: var(--line); margin-top: 10px;
+    overflow: hidden; }
+  .bar > div { height: 100%; background: var(--accent); width: 0; }
+  .note { color: var(--muted); font-size: 12px; margin-top: 8px; line-height: 1.35;
+    word-break: break-word; }
+
+  h2 { font-size: 16px; margin: 0; }
+  .list-head { display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 10px; }
+  .list-head button, #more { border: 0; border-radius: 10px; background: var(--panel);
+    color: var(--text); font-size: 14px; padding: 8px 12px; cursor: pointer; }
+  #more { display: block; margin: 14px auto 0; padding: 10px 24px; }
+  table { width: 100%; border-collapse: collapse; background: var(--panel);
+    border-radius: 14px; overflow: hidden; font-variant-numeric: tabular-nums; }
+  th, td { padding: 10px 12px; text-align: left; font-size: 14px;
+    border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; font-size: 12px;
+    text-transform: uppercase; letter-spacing: .04em; }
+  tr:last-child td { border-bottom: 0; }
+  td.num, th.num { text-align: right; }
+  .in { color: var(--ok); }
+  .out { color: var(--text); }
+  .chip { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; }
+  .chip.done { background: #173d2a; color: #8ee6b4; }
+  .chip.pending { background: #3d3317; color: #f0d48a; }
+  .chip.failed { background: #3d1a17; color: #f0a39b; }
+  td a { color: var(--accent); }
+  #empty, #err { color: var(--muted); padding: 18px; text-align: center; }
+  #err { color: var(--bad); }
+  @media (max-width: 600px) { .hide-sm { display: none; } }
+
+  .tile button, .payouts button { margin-top: 10px; border: 0; border-radius: 10px;
+    background: var(--accent); color: #111; font-weight: 700; font-size: 14px;
+    padding: 8px 14px; cursor: pointer; }
+  .payouts { margin: -8px 0 24px; }
+  .payouts summary { color: var(--muted); font-size: 14px; cursor: pointer; padding: 6px 0; }
+  .payouts button { margin: 0; padding: 4px 10px; background: var(--line); color: var(--text);
+    font-weight: 400; }
+  dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line);
+    border-radius: 14px; padding: 20px; width: min(92vw, 360px); }
+  dialog::backdrop { background: rgba(0,0,0,.6); }
+  dialog h3 { margin: 0 0 14px; font-size: 18px; }
+  dialog label { display: block; color: var(--muted); font-size: 13px; margin: 12px 0 4px; }
+  dialog input, dialog select { width: 100%; padding: 10px; border-radius: 10px;
+    border: 1px solid var(--line); background: var(--bg); color: var(--text); font-size: 17px; }
+  dialog .row { display: flex; gap: 10px; margin-top: 18px; }
+  dialog .row button { flex: 1; padding: 12px; border: 0; border-radius: 10px; font-size: 16px;
+    font-weight: 700; cursor: pointer; }
+  #po-save { background: var(--accent); color: #111; }
+  #po-cancel { background: var(--line); color: var(--text); }
+  #po-err, #pay-err { color: var(--bad); font-size: 13px; min-height: 18px; margin-top: 8px; }
+  dialog textarea { width: 100%; padding: 10px; border-radius: 10px; resize: vertical;
+    border: 1px solid var(--line); background: var(--bg); color: var(--text);
+    font: 13px ui-monospace, monospace; word-break: break-all; }
+  .kv { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0;
+    border-bottom: 1px solid var(--line); font-size: 15px; font-variant-numeric: tabular-nums; }
+  .kv span:first-child { color: var(--muted); }
+  .kv span:last-child { text-align: right; word-break: break-word; }
+  .kv.total { font-weight: 700; font-size: 17px; }
+  dialog label.check { display: flex; align-items: center; gap: 8px; color: var(--text);
+    font-size: 15px; margin-top: 16px; }
+  dialog label.check input { width: auto; }
+  #pay-go { background: var(--accent); color: #111; }
+  #pay-cancel { background: var(--line); color: var(--text); }
+  #pay-result { font-size: 18px; font-weight: 700; text-align: center; padding: 12px 0 4px; }
+  #pay-result.ok { color: var(--ok); }
+  #pay-result.bad { color: var(--bad); }
+  #pay-detail { color: var(--muted); font-size: 14px; text-align: center; line-height: 1.4; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>Dashboard</h1>
+      <div id="updated"></div>
+    </div>
+    <a href="/">&larr; Till</a>
+  </header>
+
+  <div id="err" hidden></div>
+
+  <section class="tiles">
+    <div class="tile">
+      <div class="label">Balance</div>
+      <div class="value" id="bal-fiat">–</div>
+      <div class="sub" id="bal-sats"></div>
+      <button id="pay-btn" hidden>Pay invoice</button>
+    </div>
+    <div class="tile">
+      <div class="label">Today</div>
+      <div class="value" id="today-fiat">–</div>
+      <div class="sub" id="today-sub"></div>
+    </div>
+    <div class="tile">
+      <div class="label">This month</div>
+      <div class="value" id="month-fiat">–</div>
+      <div class="sub" id="month-sub"></div>
+    </div>
+    <div class="tile">
+      <div class="label">All time</div>
+      <div class="value" id="all-fiat">–</div>
+      <div class="sub" id="all-sub"></div>
+    </div>
+    <div class="tile">
+      <div class="label">Tips owed to staff</div>
+      <div class="value" id="tips-owed">–</div>
+      <div class="sub" id="tips-sub"></div>
+      <button id="tips-pay">Mark tips paid</button>
+    </div>
+    <div class="tile">
+      <div class="label">Next sweep to L1</div>
+      <div class="value" id="sweep-pct">–</div>
+      <div class="bar"><div id="sweep-bar"></div></div>
+      <div class="note" id="sweep-note"></div>
+    </div>
+  </section>
+
+  <details class="payouts" id="payouts" hidden>
+    <summary id="payouts-title">Tip payouts</summary>
+    <table>
+      <thead><tr><th>When</th><th class="num">Amount</th><th>How</th>
+        <th class="hide-sm">Note</th><th></th></tr></thead>
+      <tbody id="payout-rows"></tbody>
+    </table>
+  </details>
+
+  <dialog id="po-dialog">
+    <h3>Mark tips paid</h3>
+    <label for="po-amount">Amount paid to staff</label>
+    <input id="po-amount" type="number" inputmode="decimal" min="0.01" step="0.01">
+    <label for="po-method">How</label>
+    <select id="po-method">
+      <option value="cash">Cash</option>
+      <option value="lightning">Lightning</option>
+      <option value="other">Other</option>
+    </select>
+    <label for="po-note">Note (optional)</label>
+    <input id="po-note" type="text" maxlength="200" placeholder="e.g. Friday shift">
+    <div id="po-err"></div>
+    <div class="row">
+      <button id="po-cancel">Cancel</button>
+      <button id="po-save">Save</button>
+    </div>
+  </dialog>
+
+  <dialog id="pay-dialog">
+    <h3>Pay a Lightning invoice</h3>
+    <div id="pay-step1">
+      <label for="pay-inv">Paste the invoice</label>
+      <textarea id="pay-inv" rows="5" placeholder="lnbc…" autocomplete="off"
+        autocapitalize="off" spellcheck="false"></textarea>
+      <div class="note" id="pay-limits"></div>
+    </div>
+    <div id="pay-step2" hidden>
+      <div class="kv"><span>Amount</span><span id="pay-amt"></span></div>
+      <div class="kv"><span>Fee, at most</span><span id="pay-fee"></span></div>
+      <div class="kv total"><span>Total</span><span id="pay-total"></span></div>
+      <div class="kv"><span>Description</span><span id="pay-memo"></span></div>
+      <label class="check"><input type="checkbox" id="pay-tip" checked>
+        Record as tips paid to staff</label>
+      <input id="pay-tip-amt" type="number" inputmode="decimal" min="0.01" step="0.01"
+        aria-label="Tip payout amount">
+    </div>
+    <div id="pay-step3" hidden>
+      <div id="pay-result"></div>
+      <div id="pay-detail"></div>
+    </div>
+    <div id="pay-err"></div>
+    <div class="row">
+      <button id="pay-cancel">Cancel</button>
+      <button id="pay-go">Check</button>
+    </div>
+  </dialog>
+
+  <div class="list-head">
+    <h2 id="list-title">Payments</h2>
+    <button id="csv">Download CSV</button>
+  </div>
+  <table>
+    <thead>
+      <tr>
+        <th>When</th><th>Description</th><th class="num">Sats</th>
+        <th class="num hide-sm">Now worth</th><th>Status</th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <div id="empty" hidden>No payments yet.</div>
+  <button id="more" hidden>Show more</button>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let currency = 'AUD';
+const money = v => v.toLocaleString(undefined, { style: 'currency', currency,
+  currencyDisplay: 'narrowSymbol', minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const sats = n => Number(n).toLocaleString();
+const when = iso => {
+  if (!iso) return '';
+  const d = new Date(iso), now = new Date();
+  const t = d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+  if (d.toDateString() === now.toDateString()) return 'Today ' + t;
+  return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) + ' ' + t;
+};
+
+// The till ends each memo with the sale and any tip, e.g. "12.50 AUD" or
+// "40.00 AUD + tip 5.00 AUD". amount is the sale without the tip.
+function saleOf(memo) {
+  const m = /(\d+\.\d\d) ([A-Z]{3})(?: \+ tip (\d+\.\d\d) [A-Z]{3})?$/.exec(memo || '');
+  return m ? { amount: Number(m[1]), cur: m[2], tip: m[3] ? Number(m[3]) : 0 } : null;
+}
+
+function describe(p) {
+  if (p.kind === 'withdrawal') return 'Sweep to L1';
+  if (p.kind === 'deposit') return 'On-chain deposit';
+  if (p.kind === 'spark') return p.direction === 'in' ? 'Spark transfer in' : 'Spark transfer out';
+  const sale = saleOf(p.memo);
+  if (p.direction === 'in') {
+    if (sale) return 'Sale ' + money(sale.amount) + (sale.tip ? ' + tip ' + money(sale.tip) : '');
+    return p.memo ? 'Sale · ' + p.memo : 'Sale';
+  }
+  return p.memo ? 'Paid · ' + p.memo : 'Lightning payment';
+}
+
+function render(d) {
+  currency = d.currency || currency;
+  const price = d.btc_price || 0;
+  const fiat = s => price ? money(s / 1e8 * price) : '–';
+
+  const avail = Number(d.balance.available_sat);
+  const incoming = Number(d.balance.incoming_sat);
+  $('bal-fiat').textContent = fiat(avail);
+  $('bal-sats').textContent = sats(avail) + ' sats' +
+    (incoming ? ' · ' + sats(incoming) + ' arriving' : '');
+
+  // Takings: every completed incoming Lightning payment counts as a sale.
+  const sales = d.payments.filter(p => p.kind === 'lightning' && p.direction === 'in'
+    && p.status === 'done');
+  const from = start => sales.filter(p => p.time && new Date(p.time) >= start);
+  const startOfDay = new Date(); startOfDay.setHours(0, 0, 0, 0);
+  const startOfMonth = new Date(startOfDay); startOfMonth.setDate(1);
+  const today = from(startOfDay);
+  const month = from(startOfMonth);
+  // A till sale counts at the amount charged, without the tip; any other
+  // payment at what its sats are worth now.
+  const saleSum = list => list.reduce((a, p) =>
+    a + (saleOf(p.memo)?.amount ?? p.sats / 1e8 * price), 0);
+  const tipSum = list => list.reduce((a, p) => a + (saleOf(p.memo)?.tip || 0), 0);
+  const tileSub = list => `${list.length} sale${list.length === 1 ? '' : 's'}` +
+    (tipSum(list) ? ` · + ${money(tipSum(list))} tips` : '');
+  // Show what customers were charged, not what the sats are worth today.
+  $('today-fiat').textContent = money(saleSum(today));
+  $('today-sub').textContent = tileSub(today);
+  $('month-fiat').textContent = money(saleSum(month));
+  $('month-sub').textContent = tileSub(month);
+  $('all-fiat').textContent = money(saleSum(sales));
+  $('all-sub').textContent = tileSub(sales);
+
+  // Tips owed: every tip taken minus every payout recorded.
+  const payouts = d.payouts || [];
+  const paidOut = payouts.reduce((a, p) => a + p.cents, 0) / 100;
+  const allTips = tipSum(sales);
+  owed = Math.round((allTips - paidOut) * 100) / 100;
+  $('tips-owed').textContent = money(owed);
+  const last = payouts.length ? payouts[payouts.length - 1] : null;
+  $('tips-sub').textContent = `All-time tips ${money(allTips)} · paid out ${money(paidOut)}` +
+    (last ? ` · last ${when(last.time)}` : '');
+  renderPayouts(payouts);
+  payCfg = d.balance.pay || null;
+  $('pay-btn').hidden = !payCfg;
+
+  const sw = d.balance.sweep;
+  if (!sw) {
+    $('sweep-pct').textContent = 'Off';
+    $('sweep-note').textContent = 'No sweep address set.';
+  } else {
+    const target = sw.threshold_fiat > 0
+      ? (price ? sw.threshold_fiat / price * 1e8 : 0)
+      : sw.threshold_sat;
+    const pct = target ? Math.min(100, avail / target * 100) : 0;
+    $('sweep-pct').textContent = target ? Math.floor(pct) + '%' : '–';
+    $('sweep-bar').style.width = pct + '%';
+    const at = sw.threshold_fiat > 0 ? money(sw.threshold_fiat) : sats(sw.threshold_sat) + ' sats';
+    const addr = sw.address.slice(0, 10) + '…' + sw.address.slice(-6);
+    const how = sw.at ? `checked daily at ${sw.at}` : `checked every ${sw.every_min} min`;
+    let note = `Sweeps everything once over ${at} to ${addr}, ${how} (fee cap ${sw.max_fee_ppm} ppm).`;
+    if (sw.last) note += ` Last: ${when(sw.last.at)}: ${sw.last.text}`;
+    $('sweep-note').textContent = note;
+  }
+
+  data = d;
+  renderRows();
+  $('updated').textContent = 'Updated ' + new Date().toLocaleTimeString() +
+    (price ? ` · 1 BTC = ${money(price)}` : '');
+}
+
+// The list shows the newest `shown` payments; Show more adds a page.
+const PAGE = 100;
+let shown = PAGE, data = null;
+
+function renderRows() {
+  const d = data, price = d.btc_price || 0;
+  const fiat = s => price ? money(s / 1e8 * price) : '–';
+  const rows = $('rows');
+  rows.replaceChildren();
+  for (const p of d.payments.slice(0, shown)) {
+    const tr = document.createElement('tr');
+    const cell = (text, cls) => {
+      const td = document.createElement('td');
+      if (cls) td.className = cls;
+      td.textContent = text;
+      tr.append(td);
+      return td;
+    };
+    cell(when(p.time));
+    const what = cell(describe(p));
+    if (p.txid) {
+      what.append(' · ');
+      const a = document.createElement('a');
+      a.href = 'https://mempool.space/tx/' + encodeURIComponent(p.txid);
+      a.target = '_blank'; a.rel = 'noopener';
+      a.textContent = 'tx';
+      what.append(a);
+    }
+    if (p.fee_sat) what.append(` · fee ${sats(p.fee_sat)}`);
+    const sign = p.direction === 'in' ? '+' : '−';
+    cell(sign + sats(p.sats), 'num ' + p.direction);
+    cell(fiat(p.sats), 'num hide-sm');
+    const st = cell('');
+    const chip = document.createElement('span');
+    chip.className = 'chip ' + p.status;
+    chip.textContent = { done: 'Done', pending: 'Pending', failed: 'Failed' }[p.status] || p.status;
+    st.append(chip);
+    rows.append(tr);
+  }
+  $('empty').hidden = d.payments.length > 0;
+  $('more').hidden = shown >= d.payments.length;
+  $('list-title').textContent = `Payments (${d.payments.length.toLocaleString()})`;
+}
+
+$('more').addEventListener('click', () => { shown += PAGE; renderRows(); });
+
+// --- tip payouts ------------------------------------------------------------
+
+let owed = 0;
+
+function renderPayouts(list) {
+  $('payouts').hidden = list.length === 0;
+  $('payouts-title').textContent = `Tip payouts (${list.length})`;
+  const rows = $('payout-rows');
+  rows.replaceChildren();
+  for (const p of [...list].reverse()) {
+    const tr = document.createElement('tr');
+    const cell = (text, cls) => {
+      const td = document.createElement('td');
+      if (cls) td.className = cls;
+      td.textContent = text;
+      tr.append(td);
+      return td;
+    };
+    cell(when(p.time));
+    cell(money(p.cents / 100), 'num');
+    cell({ cash: 'Cash', lightning: 'Lightning', other: 'Other' }[p.method] || p.method);
+    cell(p.note || '', 'hide-sm');
+    const del = document.createElement('button');
+    del.textContent = 'Delete';
+    del.addEventListener('click', async () => {
+      if (!confirm(`Delete the ${money(p.cents / 100)} payout from ${when(p.time)}? ` +
+        'The amount goes back to tips owed.')) return;
+      try { await post('/api/tips/payout/delete?id=' + encodeURIComponent(p.id), {}); }
+      catch (e) { alert(e.message); }
+      load();
+    });
+    cell('').append(del);
+    rows.append(tr);
+  }
+}
+
+async function post(path, body) {
+  const r = await fetch(path, { method: 'POST',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status);
+  return j;
+}
+
+$('tips-pay').addEventListener('click', () => {
+  $('po-amount').value = owed > 0 ? owed.toFixed(2) : '';
+  $('po-note').value = '';
+  $('po-err').textContent = '';
+  $('po-dialog').showModal();
+});
+$('po-cancel').addEventListener('click', () => $('po-dialog').close());
+$('po-save').addEventListener('click', async () => {
+  const cents = Math.round(Number($('po-amount').value) * 100);
+  if (!(cents > 0)) { $('po-err').textContent = 'Enter the amount you paid.'; return; }
+  $('po-save').disabled = true;
+  try {
+    await post('/api/tips/payout', { cents, method: $('po-method').value,
+      note: $('po-note').value });
+    $('po-dialog').close();
+    load();
+  } catch (e) {
+    $('po-err').textContent = e.message;
+  } finally {
+    $('po-save').disabled = false;
+  }
+});
+
+// --- paying invoices -----------------------------------------------------------
+
+// The dialog goes: paste (step 1) → check amount and fee (step 2) → result
+// (step 3). spark-helper enforces the limits; this only shows them.
+let payCfg = null, quote = null, payBusy = false, payStep = 1;
+const fiatOf = s => data?.btc_price ? money(s / 1e8 * data.btc_price) : '';
+const withFiat = s => sats(s) + ' sats' + (fiatOf(s) ? ' · ' + fiatOf(s) : '');
+
+function payShow(step) {
+  payStep = step;
+  for (const n of [1, 2, 3]) $('pay-step' + n).hidden = n !== step;
+  $('pay-err').textContent = '';
+  $('pay-cancel').hidden = step === 3;
+  $('pay-go').textContent = step === 1 ? 'Check'
+    : step === 2 ? 'Pay ' + (fiatOf(quote.amount_sat + quote.fee_sat) || sats(quote.amount_sat) + ' sats')
+    : 'Done';
+}
+
+function payResult(cls, title, detail) {
+  payShow(3);
+  $('pay-result').className = cls;
+  $('pay-result').textContent = title;
+  $('pay-detail').textContent = detail || '';
+}
+
+$('pay-btn').addEventListener('click', () => {
+  quote = null;
+  $('pay-inv').value = '';
+  if (payCfg) {
+    const left = Math.max(0, payCfg.daily_sat - payCfg.used_24h_sat);
+    $('pay-limits').textContent = `Up to ${withFiat(payCfg.max_sat)} per payment; ` +
+      `${withFiat(left)} left of the 24-hour limit.`;
+  }
+  payShow(1);
+  $('pay-dialog').showModal();
+  $('pay-inv').focus();
+});
+$('pay-cancel').addEventListener('click', () => { if (!payBusy) $('pay-dialog').close(); });
+$('pay-dialog').addEventListener('cancel', e => { if (payBusy) e.preventDefault(); });
+$('pay-tip').addEventListener('change', () => { $('pay-tip-amt').disabled = !$('pay-tip').checked; });
+
+$('pay-go').addEventListener('click', async () => {
+  if (payBusy) return;
+  if (payStep === 3) { $('pay-dialog').close(); load(); return; }
+  payBusy = true;
+  $('pay-go').disabled = true;
+  try {
+    if (payStep === 1) await payCheck();
+    else await paySend();
+  } catch (e) {
+    $('pay-err').textContent = e.message;
+  } finally {
+    payBusy = false;
+    $('pay-go').disabled = false;
+  }
+});
+
+async function payCheck() {
+  const invoice = $('pay-inv').value.trim();
+  if (!invoice) throw new Error('Paste the invoice first.');
+  $('pay-go').textContent = 'Checking…';
+  try {
+    quote = await post('/api/pay/quote', { invoice });
+  } catch (e) {
+    $('pay-go').textContent = 'Check';
+    throw e;
+  }
+  quote.invoice = invoice;
+  $('pay-amt').textContent = withFiat(quote.amount_sat);
+  $('pay-fee').textContent = sats(quote.fee_sat) + ' sats';
+  $('pay-total').textContent = withFiat(quote.amount_sat + quote.fee_sat);
+  $('pay-memo').textContent = quote.memo || '(none)';
+  const price = data?.btc_price || 0;
+  $('pay-tip-amt').value = price ? (quote.amount_sat / 1e8 * price).toFixed(2) : '';
+  $('pay-tip').checked = true;
+  $('pay-tip-amt').disabled = false;
+  payShow(2);
+}
+
+async function paySend() {
+  const tipCents = $('pay-tip').checked ? Math.round(Number($('pay-tip-amt').value) * 100) : 0;
+  if ($('pay-tip').checked && !(tipCents > 0)) {
+    throw new Error('Enter the tip amount to record, or untick the box.');
+  }
+  $('pay-go').textContent = 'Paying…';
+  $('pay-cancel').hidden = true;
+  let r;
+  try {
+    r = await post('/api/pay/send', { invoice: quote.invoice, max_fee_sat: quote.fee_sat });
+  } catch (e) {
+    payShow(2);
+    throw e;
+  }
+  // A Lightning payment usually settles in seconds; watch it for a minute.
+  for (let i = 0; r.status === 'pending' && i < 30; i++) {
+    await new Promise(ok => setTimeout(ok, 2000));
+    try { r = { ...r, ...await post('/api/pay/status', { hash: quote.hash }) }; } catch {}
+  }
+  if (r.status === 'paid') {
+    let detail = `${withFiat(quote.amount_sat)} sent, fee ${sats(r.fee_sat ?? quote.fee_sat)} sats.`;
+    if (tipCents > 0) {
+      try {
+        const note = (quote.memo ? quote.memo + ' · ' : '') + sats(quote.amount_sat) + ' sats';
+        await post('/api/tips/payout', { cents: tipCents, method: 'lightning', note });
+        detail += ` Recorded ${money(tipCents / 100)} as tips paid.`;
+      } catch (e) {
+        detail += ` Couldn't record the tip payout (${e.message}): use Mark tips paid.`;
+      }
+    }
+    payResult('ok', 'Paid ✓', detail);
+  } else if (r.status === 'failed') {
+    payResult('bad', 'Payment failed', 'Nothing was sent. Ask for a new invoice and try again.');
+  } else if (r.status === 'pending') {
+    payResult('', 'Still going through',
+      'Check the payments list in a minute. Don’t pay the same amount again with a new invoice yet.' +
+      (tipCents > 0 ? ' Record the tip payout with Mark tips paid once it shows as Done.' : ''));
+  } else {
+    // "error": unclear whether it went out. Paying the same invoice again is
+    // safe: it reuses the same transfer, so it can't pay twice.
+    payShow(2);
+    $('pay-err').textContent = `Not sure it went through: ${r.message}. ` +
+      'Press Pay again in a minute: the same invoice can’t be paid twice.';
+  }
+}
+
+// csv downloads every payment, for bookkeeping.
+$('csv').addEventListener('click', () => {
+  if (!data) return;
+  const q = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+  const lines = [['time', 'type', 'direction', 'description', 'sale_amount',
+    'tip_amount', 'currency', 'sats', 'fee_sats', 'status', 'txid'].join(',')];
+  for (const p of data.payments) {
+    const sale = p.direction === 'in' ? saleOf(p.memo) : null;
+    lines.push([p.time, p.kind, p.direction, describe(p), sale?.amount ?? '',
+      sale ? sale.tip : '', sale?.cur ?? '', p.direction === 'in' ? p.sats : -p.sats, p.fee_sat ?? '',
+      p.status, p.txid].map(q).join(','));
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([lines.join('\n') + '\n'], { type: 'text/csv' }));
+  a.download = 'wavepos-payments-' + new Date().toISOString().slice(0, 10) + '.csv';
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+});
+
+async function load() {
+  try {
+    const r = await fetch('/api/dashboard');
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status);
+    $('err').hidden = true;
+    render(j);
+  } catch (e) {
+    $('err').hidden = false;
+    $('err').textContent = 'Could not load: ' + e.message;
+  }
+}
+
+load();
+setInterval(load, 30000);
+</script>
+</body>
+</html>

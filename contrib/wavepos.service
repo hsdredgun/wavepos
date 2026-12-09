@@ -1,12 +1,11 @@
 [Unit]
 Description=WavePos point-of-sale
-After=network-online.target waved.service
-Wants=network-online.target waved.service
+After=network-online.target spark-helper.service
+Wants=network-online.target spark-helper.service
 
 [Service]
 ExecStart=/usr/local/bin/wavepos \
   -listen 127.0.0.1:8080 \
-  -macaroon /root/.waved/pos.macaroon \
   -currency AUD
 Restart=always
 RestartSec=5

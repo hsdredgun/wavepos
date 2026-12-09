@@ -1,12 +1,11 @@
-// wavepos is a tiny fiat point-of-sale in front of a Wavelength (waved)
-// daemon: punch an amount, get a Lightning invoice QR, see it go green.
+// wavepos is a tiny fiat point-of-sale in front of a Spark wallet (run by
+// spark-helper): punch an amount, get a Lightning invoice QR, see it go green.
 package main
 
 import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/subtle"
 	"embed"
 	"encoding/base64"
 	"encoding/hex"
@@ -18,7 +17,6 @@ import (
 	"log"
 	"math"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,14 +25,10 @@ import (
 	qrcode "github.com/skip2/go-qrcode"
 )
 
-//go:embed index.html
+//go:embed index.html dashboard.html
 var static embed.FS
 
 const (
-	// maxCents caps a single bill (in fiat cents) so a fat-fingered amount
-	// can't create a silly invoice.
-	maxCents = 100000 // 1,000.00
-
 	// qrLife is how long a QR is shown before the till offers a fresh one.
 	qrLife = 15 * time.Minute
 
@@ -54,14 +48,13 @@ var zeroDecimal = map[string]bool{
 	"PYG": true, "UGX": true, "XAF": true, "XOF": true, "IDR": true,
 }
 
-// waveClient talks to the waved REST gateway.
-type waveClient struct {
+// sparkClient talks to spark-helper, which holds the Spark wallet.
+type sparkClient struct {
 	base string
-	mac  string
 	hc   *http.Client
 }
 
-func (w *waveClient) call(ctx context.Context, path string, req, resp any) error {
+func (w *sparkClient) call(ctx context.Context, path string, req, resp any) error {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return err
@@ -72,14 +65,14 @@ func (w *waveClient) call(ctx context.Context, path string, req, resp any) error
 		return err
 	}
 	r.Header.Set("Content-Type", "application/json")
-	r.Header.Set("macaroon", w.mac)
 
 	res, err := w.hc.Do(r)
 	if err != nil {
-		return fmt.Errorf("waved unreachable: %w", err)
+		return fmt.Errorf("spark-helper unreachable: %w", err)
 	}
 	defer res.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	// The full payment history can run to several megabytes.
+	data, err := io.ReadAll(io.LimitReader(res.Body, 64<<20))
 	if err != nil {
 		return err
 	}
@@ -90,7 +83,7 @@ func (w *waveClient) call(ctx context.Context, path string, req, resp any) error
 		if json.Unmarshal(data, &e) == nil && e.Message != "" {
 			return errors.New(e.Message)
 		}
-		return fmt.Errorf("waved: HTTP %d", res.StatusCode)
+		return fmt.Errorf("spark-helper: HTTP %d", res.StatusCode)
 	}
 	return json.Unmarshal(data, resp)
 }
@@ -188,24 +181,6 @@ func satsFor(cents int64, price float64) int64 {
 	return int64(math.Round(float64(cents) / 100 / price * 1e8))
 }
 
-// splitCents divides a bill into near-equal parts that each stay under
-// limitSats at price, so no single invoice passes the operator's per-VTXO
-// maximum.
-func splitCents(total int64, price float64, limitSats int64) []int64 {
-	n := int64(1)
-	if s := satsFor(total, price); s > limitSats {
-		n = (s + limitSats - 1) / limitSats
-	}
-	parts := make([]int64, n)
-	for i := range parts {
-		parts[i] = total / n
-		if int64(i) < total%n {
-			parts[i]++
-		}
-	}
-	return parts
-}
-
 // fmtCents renders cents as "12.50 AUD".
 func fmtCents(c int64, cur string) string {
 	return fmt.Sprintf("%d.%02d %s", c/100, c%100, cur)
@@ -213,7 +188,7 @@ func fmtCents(c int64, cur string) string {
 
 // invoice is one Lightning invoice created for a part of a bill.
 type invoice struct {
-	id      string // waved WalletEntry id
+	id      string // Spark lightning receive request id
 	bolt11  string
 	qr      string // PNG data URL
 	part    int
@@ -233,7 +208,8 @@ func (in *invoice) watched() bool {
 // a retry can never lose track of a payment.
 type bill struct {
 	id       string
-	total    int64   // cents
+	total    int64   // cents: sale plus tip
+	tip      int64   // cents of total that are a tip
 	parts    []int64 // cents per part
 	paid     []bool  // per part
 	cur      int     // first unpaid part
@@ -262,11 +238,13 @@ type notice struct {
 }
 
 type server struct {
-	wave       *waveClient
-	rate       *rateCache
-	memo       string
-	maxInvoice int64 // operator max_vtxo_amount: largest single receive
-	maxBalance int64 // operator max_user_balance: most the wallet may hold
+	spark    *sparkClient
+	pay      *sparkClient // the same helper, with time for a payment to go out
+	rate     *rateCache
+	memo     string
+	maxCents int64 // largest bill, so a fat-fingered amount can't go through
+	tips     []int // tip percentages offered at the till; none turns tips off
+	payouts  *payoutStore
 
 	mu      sync.Mutex
 	bills   map[string]*bill
@@ -283,56 +261,19 @@ func (s *server) addNotice(format string, args ...any) {
 	log.Printf("NOTICE: %s", n.Text)
 }
 
-// held returns what the wallet holds or is about to hold, for the
-// max_user_balance check.
-func (s *server) held(ctx context.Context) (int64, error) {
-	var st struct {
-		Balance struct {
-			Confirmed int64 `json:"confirmed_sat,string"`
-			PendingIn int64 `json:"pending_in_sat,string"`
-			Credit    int64 `json:"credit_available_sat,string"`
-		} `json:"balance"`
-	}
-	if err := s.wave.call(ctx, "/v1/wallet/status", map[string]any{}, &st); err != nil {
-		return 0, err
-	}
-	b := st.Balance
-	return b.Confirmed + b.PendingIn + b.Credit, nil
-}
-
-// outstanding sums the sats of every invoice that could still be paid,
-// except those for skip's current part (about to be replaced). Callers hold
-// s.mu.
-func (s *server) outstanding(skip *bill) int64 {
-	var sum int64
-	for _, b := range s.bills {
-		for _, in := range b.invoices {
-			if in.watched() && !(b == skip && in.part == skip.cur) {
-				sum += in.sats
-			}
-		}
-	}
-	return sum
-}
-
-// status asks waved whether an invoice is pending, paid or failed.
+// status asks spark-helper whether an invoice is pending, paid, failed or
+// stuck (paid, but Spark couldn't move it into the wallet).
 func (s *server) status(ctx context.Context, id string) (string, error) {
 	var res struct {
-		Entry struct {
-			Status json.RawMessage `json:"status"`
-		} `json:"entry"`
+		Status string `json:"status"`
 	}
-	err := s.wave.call(ctx, "/v1/wallet/inspect/activity",
-		map[string]any{"id": id}, &res)
+	err := s.spark.call(ctx, "/v1/invoice/status", map[string]any{"id": id}, &res)
 	if err != nil {
 		return "", err
 	}
-	// The gateway may render the enum as its name or its number.
-	switch strings.Trim(string(res.Entry.Status), `"`) {
-	case "ENTRY_STATUS_COMPLETE", "2":
-		return "paid", nil
-	case "ENTRY_STATUS_FAILED", "3":
-		return "failed", nil
+	switch res.Status {
+	case "paid", "failed", "stuck":
+		return res.Status, nil
 	}
 	return "pending", nil
 }
@@ -347,14 +288,10 @@ func (s *server) newInvoice(ctx context.Context, b *bill) {
 	}
 	b.creating = true
 	part, cents := b.cur, b.parts[b.cur]
-	var remaining int64
-	for _, c := range b.parts[b.cur:] {
-		remaining += c
-	}
-	other := s.outstanding(b)
+	label := billLabel(b.total, b.tip, s.rate.currency)
 	s.mu.Unlock()
 
-	in, err := s.makeInvoice(ctx, part, cents, remaining, other)
+	in, err := s.makeInvoice(ctx, part, cents, label)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -371,8 +308,18 @@ func (s *server) newInvoice(ctx context.Context, b *bill) {
 	b.invoices = append(b.invoices, in)
 }
 
-func (s *server) makeInvoice(ctx context.Context, part int, cents, remaining,
-	other int64) (*invoice, error) {
+// billLabel is what goes in the invoice memo after the shop's prefix, e.g.
+// "40.00 AUD + tip 5.00 AUD". The dashboard reads sales and tips back from
+// it, so keep the format stable.
+func billLabel(total, tip int64, cur string) string {
+	if tip <= 0 {
+		return fmtCents(total, cur)
+	}
+	return fmtCents(total-tip, cur) + " + tip " + fmtCents(tip, cur)
+}
+
+func (s *server) makeInvoice(ctx context.Context, part int, cents int64,
+	label string) (*invoice, error) {
 
 	cur := s.rate.currency
 	price, err := s.rate.get(ctx)
@@ -383,37 +330,20 @@ func (s *server) makeInvoice(ctx context.Context, part int, cents, remaining,
 	if sats < 1 {
 		return nil, errors.New("amount too small")
 	}
-	if sats > s.maxInvoice {
-		return nil, fmt.Errorf("the BTC price moved since this bill was split; "+
-			"cancel and charge the remaining %s again",
-			fmtCents(remaining, cur))
-	}
-	held, err := s.held(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if room := s.maxBalance - held - other; satsFor(remaining, price) > room {
-		roomC := int64(float64(max(room, 0)) / 1e8 * price * 100)
-		return nil, fmt.Errorf("bill too big for the wallet right now: max %s "+
-			"(a sweep frees up room every few minutes)", fmtCents(roomC, cur))
-	}
 
-	amount := fmtCents(cents, cur)
 	var recv struct {
+		ID      string `json:"id"`
 		Invoice string `json:"invoice"`
-		Entry   struct {
-			ID string `json:"id"`
-		} `json:"entry"`
 	}
-	err = s.wave.call(ctx, "/v1/wallet/recv", map[string]any{
+	err = s.spark.call(ctx, "/v1/invoice/create", map[string]any{
 		"amt_sat": sats,
-		"memo":    strings.TrimSpace(s.memo + " " + amount),
+		"memo":    strings.TrimSpace(s.memo + " " + label),
 	}, &recv)
 	if err != nil {
 		return nil, err
 	}
-	if recv.Invoice == "" || recv.Entry.ID == "" {
-		return nil, errors.New("waved returned no invoice")
+	if recv.Invoice == "" || recv.ID == "" {
+		return nil, errors.New("spark-helper returned no invoice")
 	}
 
 	// Uppercase keeps the QR in alphanumeric mode: smaller, easier to scan.
@@ -422,9 +352,9 @@ func (s *server) makeInvoice(ctx context.Context, part int, cents, remaining,
 	if err != nil {
 		return nil, err
 	}
-	log.Printf("invoice %s: %s = %d sats @ %.0f", recv.Entry.ID, amount, sats, price)
+	log.Printf("invoice %s: %s = %d sats @ %.0f", recv.ID, label, sats, price)
 	return &invoice{
-		id: recv.Entry.ID, bolt11: recv.Invoice, part: part, cents: cents,
+		id: recv.ID, bolt11: recv.Invoice, part: part, cents: cents,
 		sats: sats, created: time.Now(),
 		qr: "data:image/png;base64," + base64.StdEncoding.EncodeToString(png),
 	}, nil
@@ -437,6 +367,13 @@ func (s *server) settle(b *bill, in *invoice, status string) {
 	switch {
 	case status == "failed":
 		in.failed = true
+	case status == "stuck":
+		// Not counted as paid, but staff must know before refunding.
+		in.failed = true
+		b.touched = time.Now()
+		s.addNotice("Bill %s: the customer paid %s, but Spark couldn't move it "+
+			"into the wallet. Check the spark-helper log and the wallet before "+
+			"refunding or charging again.", b.id, fmtCents(in.cents, cur))
 	case status == "paid" && !in.paid:
 		in.paid = true
 		b.touched = time.Now()
@@ -522,6 +459,7 @@ type billView struct {
 	ID         string   `json:"id"`
 	State      string   `json:"state"`
 	TotalCents int64    `json:"total_cents"`
+	TipCents   int64    `json:"tip_cents"`
 	PaidCents  int64    `json:"paid_cents"`
 	ExtraCents int64    `json:"extra_cents"`
 	Part       int      `json:"part"`  // 1-based current part
@@ -542,7 +480,7 @@ type qrView struct {
 // view snapshots a bill for the till. Callers hold s.mu.
 func (s *server) view(b *bill) billView {
 	v := billView{
-		ID: b.id, State: b.state, TotalCents: b.total, PaidCents: b.paidC,
+		ID: b.id, State: b.state, TotalCents: b.total, TipCents: b.tip, PaidCents: b.paidC,
 		ExtraCents: b.extraC, Part: min(b.cur+1, len(b.parts)),
 		Parts: len(b.parts), Error: b.err, Notices: s.notices,
 	}
@@ -579,46 +517,77 @@ func (s *server) handleRate(w http.ResponseWriter, r *http.Request) {
 	notices := s.notices
 	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"btc_price":        p,
-		"currency":         s.rate.currency,
-		"max_invoice_sats": s.maxInvoice,
-		"notices":          notices,
+		"btc_price": p,
+		"currency":  s.rate.currency,
+		"tips":      s.tips,
+		"notices":   notices,
 	})
 }
 
-// handleNewBill starts a sale: split it, create the first invoice and start
-// watching.
+// handleDashboard gathers what the dashboard shows: balance, sweep status,
+// recent payments and the current BTC price.
+func (s *server) handleDashboard(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var bal json.RawMessage
+	if err := s.spark.call(ctx, "/v1/balance", map[string]any{}, &bal); err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	var hist struct {
+		Payments json.RawMessage `json:"payments"`
+	}
+	if err := s.spark.call(ctx, "/v1/history", map[string]any{}, &hist); err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	// A missing price only blanks the fiat columns.
+	price, err := s.rate.get(ctx)
+	if err != nil {
+		log.Printf("dashboard rate: %v", err)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"currency":  s.rate.currency,
+		"btc_price": price,
+		"balance":   bal,
+		"payments":  hist.Payments,
+		"payouts":   s.payouts.all(),
+	})
+}
+
+// handleNewBill starts a sale: create its invoice and start watching.
 func (s *server) handleNewBill(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
 		return
 	}
 	var req struct {
-		Cents int64 `json:"cents"`
+		Cents    int64 `json:"cents"`
+		TipCents int64 `json:"tip_cents"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1024)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if req.Cents <= 0 || req.Cents > maxCents {
+	if req.Cents <= 0 || req.Cents > s.maxCents {
 		writeErr(w, http.StatusBadRequest,
-			fmt.Errorf("amount must be between 0.01 and %d", maxCents/100))
-		return
-	}
-	price, err := s.rate.get(r.Context())
-	if err != nil {
-		writeErr(w, http.StatusBadGateway,
-			fmt.Errorf("no BTC/%s rate: %w", s.rate.currency, err))
+			fmt.Errorf("amount must be between 0.01 and %d", s.maxCents/100))
 		return
 	}
 
-	// Each part stays 10% under the limit so a small price move between
-	// parts can't push one over.
-	parts := splitCents(req.Cents, price, s.maxInvoice*9/10)
+	if req.TipCents < 0 || req.TipCents > maxTip(req.Cents) {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("tip can be at most %s",
+			fmtCents(maxTip(req.Cents), s.rate.currency)))
+		return
+	}
+	total := req.Cents + req.TipCents
+
+	// Spark has no per-payment limit, so a bill is always one part. The
+	// part bookkeeping stays: it tracks retried QRs and double payments.
+	parts := []int64{total}
 	id := make([]byte, 4)
 	rand.Read(id)
 	b := &bill{
-		id: hex.EncodeToString(id), total: req.Cents, parts: parts,
+		id: hex.EncodeToString(id), total: total, tip: req.TipCents, parts: parts,
 		paid: make([]bool, len(parts)), state: "open", touched: time.Now(),
 	}
 	s.newInvoice(r.Context(), b)
@@ -718,47 +687,21 @@ func (s *server) handleAck(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"notices": s.notices})
 }
 
-// requireKey locks the POS behind a shared shop key. Visiting a page with
-// ?k=<key> stores the key in a cookie for the API calls that follow, so the
-// till only needs a bookmarked link and no account. The key stays in the URL
-// on purpose: an iOS home-screen app keeps its own cookie jar and bookmarks
-// the URL as shown.
-func requireKey(key string, next http.Handler) http.Handler {
-	const cookie = "wavepos_key"
-	match := func(s string) bool {
-		return subtle.ConstantTimeCompare([]byte(s), []byte(key)) == 1
-	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if k := r.URL.Query().Get("k"); k != "" && match(k) {
-			http.SetCookie(w, &http.Cookie{
-				Name: cookie, Value: key, Path: "/", MaxAge: 365 * 24 * 3600,
-				HttpOnly: true, SameSite: http.SameSiteStrictMode,
-			})
-			next.ServeHTTP(w, r)
-			return
-		}
-		if c, err := r.Cookie(cookie); err == nil && match(c.Value) {
-			next.ServeHTTP(w, r)
-			return
-		}
-		http.Error(w, "Locked", http.StatusUnauthorized)
-	})
-}
-
 func main() {
 	listen := flag.String("listen", "127.0.0.1:8080", "HTTP listen address")
-	waveURL := flag.String("waved", "http://127.0.0.1:10031", "waved REST gateway URL")
-	macPath := flag.String("macaroon", "",
-		"waved macaroon file (bake a receive-only one, see README)")
+	sparkURL := flag.String("spark", "http://127.0.0.1:10040", "spark-helper URL")
 	currency := flag.String("currency", "AUD",
 		"fiat currency code with cents, e.g. AUD, USD, EUR")
 	memo := flag.String("memo", "", "invoice memo prefix, e.g. your shop name")
-	maxInvoice := flag.Int64("max-invoice-sats", 50000,
-		"largest single invoice (operator max_vtxo_amount)")
-	maxBalance := flag.Int64("max-balance-sats", 300000,
-		"most the wallet may hold (operator max_user_balance)")
+	maxBill := flag.Int64("max-bill", 1000,
+		"largest bill in whole currency units, against fat-fingered amounts")
 	keyFile := flag.String("key-file", "",
-		"file holding the shop key; empty leaves the POS unlocked")
+		"file holding the shop key (opens the till); empty leaves the till unlocked")
+	ownerKeyFile := flag.String("owner-key-file", "",
+		"file holding the owner key (opens the dashboard); empty lets the shop key open it")
+	tipsFlag := flag.String("tips", "5,10,15",
+		"tip percentages offered after Charge (a Custom button is always added), or off")
+	dataDir := flag.String("data-dir", "/var/lib/wavepos", "where the tip payout ledger is kept")
 	icon := flag.String("icon", "",
 		"PNG shown as the browser tab and home-screen icon (180x180 works best)")
 	flag.Parse()
@@ -767,29 +710,44 @@ func main() {
 	if zeroDecimal[cur] {
 		log.Fatalf("-currency %s has no cents, which WavePos doesn't support yet", cur)
 	}
-	if *macPath == "" {
-		log.Fatal("-macaroon is required")
+	if *maxBill < 1 || *maxBill > 1e9 {
+		log.Fatal("-max-bill must be between 1 and 1000000000")
 	}
-	mac, err := os.ReadFile(*macPath)
+	tips, err := parseTips(*tipsFlag)
 	if err != nil {
-		log.Fatalf("read macaroon: %v", err)
+		log.Fatalf("-tips: %v", err)
+	}
+	payouts, err := openPayouts(*dataDir)
+	if err != nil {
+		log.Fatalf("tip ledger: %v", err)
 	}
 
 	hc := &http.Client{Timeout: 30 * time.Second}
 	s := &server{
-		wave: &waveClient{base: strings.TrimRight(*waveURL, "/"),
-			mac: hex.EncodeToString(mac), hc: hc},
+		spark: &sparkClient{base: strings.TrimRight(*sparkURL, "/"), hc: hc},
+		pay: &sparkClient{base: strings.TrimRight(*sparkURL, "/"),
+			hc: &http.Client{Timeout: 2 * time.Minute}},
 		rate: &rateCache{currency: cur,
 			hc: &http.Client{Timeout: 10 * time.Second}},
-		memo:       *memo,
-		maxInvoice: *maxInvoice,
-		maxBalance: *maxBalance,
-		bills:      make(map[string]*bill),
+		memo:     *memo,
+		maxCents: *maxBill * 100,
+		tips:     tips,
+		payouts:  payouts,
+		bills:    make(map[string]*bill),
 	}
 
 	mux := http.NewServeMux()
 	mux.Handle("/", http.FileServer(http.FS(static)))
 	mux.HandleFunc("/api/rate", s.handleRate)
+	mux.HandleFunc("/api/dashboard", s.handleDashboard)
+	mux.HandleFunc("/api/tips/payout", s.handlePayout)
+	mux.HandleFunc("/api/tips/payout/delete", s.handlePayoutDelete)
+	for p := range payPaths {
+		mux.HandleFunc(p, s.handlePay)
+	}
+	mux.HandleFunc("/dashboard", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFileFS(w, r, static, "dashboard.html")
+	})
 	mux.HandleFunc("/api/bill/new", s.handleNewBill)
 	mux.HandleFunc("/api/bill", s.handleBill)
 	mux.HandleFunc("/api/bill/retry", s.handleRetry)
@@ -803,20 +761,24 @@ func main() {
 		http.ServeFile(w, r, *icon)
 	})
 
-	var handler http.Handler = mux
+	gate := keyGate{next: mux}
 	if *keyFile != "" {
-		key, err := os.ReadFile(*keyFile)
-		if err != nil {
-			log.Fatalf("read key: %v", err)
+		if gate.shop, err = readKey(*keyFile, "shop"); err != nil {
+			log.Fatal(err)
 		}
-		k := strings.TrimSpace(string(key))
-		if len(k) < 16 {
-			log.Fatalf("shop key in %s is shorter than 16 chars", *keyFile)
+	}
+	if *ownerKeyFile != "" {
+		if gate.owner, err = readKey(*ownerKeyFile, "owner"); err != nil {
+			log.Fatal(err)
 		}
-		handler = requireKey(k, mux)
+		if gate.owner == gate.shop {
+			log.Fatal("the owner key must differ from the shop key")
+		}
+	} else {
+		log.Printf("no -owner-key-file: anyone with the shop key can open the dashboard")
 	}
 
-	log.Printf("wavepos listening on %s (waved %s, %s, locked=%v)",
-		*listen, *waveURL, cur, *keyFile != "")
-	log.Fatal(http.ListenAndServe(*listen, handler))
+	log.Printf("wavepos listening on %s (spark-helper %s, %s, locked=%v, owner key=%v, tips=%v)",
+		*listen, *sparkURL, cur, *keyFile != "", *ownerKeyFile != "", tips)
+	log.Fatal(http.ListenAndServe(*listen, gate))
 }

@@ -28,7 +28,8 @@ jobs:
               go build -trimpath -ldflags "-s -w" \
               -o dist/wavepos-linux-$arch .
           done
-          cd dist && sha256sum wavepos-* > SHA256SUMS
+          tar czf dist/spark-helper.tar.gz spark-helper
+          cd dist && sha256sum wavepos-* spark-helper.tar.gz > SHA256SUMS
 
       - name: Publish release
         env:

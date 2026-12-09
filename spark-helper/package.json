@@ -1,0 +1,15 @@
+{
+  "name": "wavepos-spark-helper",
+  "version": "0.3.0",
+  "private": true,
+  "description": "Holds the Spark wallet for WavePos and serves its API on localhost",
+  "type": "module",
+  "main": "spark-helper.mjs",
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@buildonspark/spark-sdk": "0.17.0",
+    "light-bolt11-decoder": "3.2.0"
+  }
+}

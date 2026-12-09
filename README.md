@@ -1,12 +1,13 @@
 # WavePos
 
 A tiny point-of-sale for taking Bitcoin payments at a shop counter, built on
-[Wavelength](https://wavelength.lightning.engineering/), Lightning Labs' Ark
-wallet.
+a [Spark](https://www.spark.money/) wallet.
 
-Punch in an amount in your local currency, the customer scans a Lightning QR,
-and the screen goes green when it's paid. There are no Lightning channels to
-open, no inbound liquidity to manage, and no domain to buy.
+Punch in an amount in your local currency, the customer picks a tip and
+scans a Lightning QR, and the screen goes green when it's paid. There are no
+Lightning channels to open, no inbound liquidity to manage, and no domain to
+buy. An owner dashboard shows your takings, the tips you owe staff, and lets
+you pay Lightning invoices.
 
 <p>
   <img src="docs/keypad.jpg" alt="WavePos keypad" height="320">
@@ -14,210 +15,136 @@ open, no inbound liquidity to manage, and no domain to buy.
 </p>
 
 > [!WARNING]
-> **Beta software on top of beta software.** Wavelength mainnet is
-> invite-only and still changing. Treat this as a "we also accept Bitcoin"
-> option, sweep often, and don't keep more on it than you can afford to lose.
+> **Young software holding real money.** The wallet is a hot wallet on the
+> machine that runs WavePos. Treat this as a "we also accept Bitcoin" option,
+> keep the auto-sweep on, and don't keep more in it than you can afford to
+> lose.
 
-## Quick start
+## Features
 
-You need a [Wavelength](https://wavelength.lightning.engineering/) `waved`
-already running on mainnet on the same machine (see
-[step 1](#1-run-wavelength-on-mainnet)). Then:
-
-```sh
-# Download the binary (use wavepos-linux-arm64 on a Raspberry Pi)
-curl -fLo /usr/local/bin/wavepos \
-  https://github.com/hsdredgun/wavepos/releases/latest/download/wavepos-linux-amd64
-chmod 755 /usr/local/bin/wavepos
-
-# Give it a macaroon that can create invoices but never spend
-wavecli bakemacaroon \
-  uri:/wavewalletrpc.WalletService/Recv \
-  uri:/wavewalletrpc.WalletService/Status \
-  uri:/wavewalletrpc.WalletInspectionService/InspectActivity \
-  --save-to /root/.waved/pos.macaroon
-
-# Run it and open http://<this-machine>:8080 on a tablet
-wavepos -listen :8080 -macaroon /root/.waved/pos.macaroon -currency AUD
-```
-
-That's enough to try it on your home network. For a real counter, read the
-full setup below: systemd, the shop key, a public HTTPS address with Tailscale
-Funnel, and the auto-sweep to cold storage.
+- **Fiat keypad** with live BTC conversion (Coinbase, with Kraken as fallback).
+- **Tips**: after Charge the customer picks No tip, 5, 10, 15% or a custom
+  amount. Tips go into one shared jar.
+- **The server owns each bill.** It watches every QR it ever made for about
+  an hour, including ones replaced, timed out or cancelled. If one of those
+  gets paid anyway, the till shows a red alert instead of the money going
+  unnoticed. A reload or a sleeping tablet picks the bill up where it was.
+- **Owner dashboard**: balance, today / this month / all time, the full
+  payment history with CSV export, tips owed to staff, and the sweep's
+  progress.
+- **Pay invoices from the dashboard** (optional), with per-payment and daily
+  limits. Handy for paying staff their tips over Lightning.
+- **Daily auto-sweep** of the balance to an on-chain address once it's worth
+  more than a set amount, with a fee cap.
+- **Two keys**: the shop key opens the till only; the owner key opens
+  everything.
 
 ## How it works
 
 ```
-Tablet browser ──HTTPS──> wavepos (Go, one binary) ──REST──> waved (Wavelength daemon)
-                                                                    │
-       wave-sweep.timer: balance over threshold → sweep to on-chain cold storage
+Tablet browser ──HTTPS──> wavepos (Go, one binary) ──HTTP, localhost──> spark-helper (Node)
+                                                                              │
+                                                                   Spark wallet (holds the seed)
 ```
 
-- **wavepos** serves the keypad page, converts fiat to sats (Coinbase, with
-  Kraken as fallback) and asks `waved` for Lightning invoices.
-- **The server owns each bill.** It splits the bill, creates every QR and
-  watches every QR it ever made for about an hour, including ones replaced
-  by "New QR", timed out or cancelled. If one of those gets paid anyway, the
-  till shows a red alert (customer overpaid, or a late payment on a cancelled
-  bill) instead of the money going unnoticed. A reload or a sleeping tablet
-  picks the bill up where it was.
-- Customers pay with **any Lightning wallet**. Payers who also use Wavelength
-  settle directly inside Ark.
-- It runs with a **receive-only macaroon**: it can create invoices and read
-  their status, but it cannot spend.
-- **wave-sweep** moves the balance to an on-chain address when it gets big,
-  because a Wavelength wallet can only hold so much (see limits).
+- **wavepos** serves the till and the dashboard, converts fiat to sats and
+  keeps track of bills. It never sees the seed.
+- **spark-helper** is a small Node program that holds the Spark wallet
+  (Spark's SDK is JavaScript only). It listens on `127.0.0.1` only and can
+  create invoices, check them, and read the balance and history. It pays
+  invoices only if you turn that on, and runs the sweep from inside the same
+  process, so the seed is loaded in one place.
+- Customers pay with **any Lightning wallet**.
 
-## Operator limits (as of Wavelength v0.1.99)
-
-Check yours with `wavecli getinfo` → `server_info`.
-
-| Limit | Value | What WavePos does about it |
-|---|---|---|
-| `max_vtxo_amount` | 50,000 sats | Bills above this are split into several equal QR payments, each 10% under the limit. The customer sees a short note explaining why. |
-| `max_user_balance` | 300,000 sats | Before each invoice WavePos checks the balance. If the payment would go over, the screen asks staff to wait for the sweep. |
-| `min_vtxo_amount_sat` | 1,000 sats | Smaller payments still work: they land as server credit and turn into a VTXO once credit passes 1,000. |
-
-When the operator raises the limits, change `-max-invoice-sats` and
-`-max-balance-sats`.
-
-## Full setup
+## Setup
 
 These steps run as root, for example in a dedicated container or VM. Adjust
 the `/root/...` paths if you run it as another user.
 
-**You need:** Linux with systemd, `git`, `make`, Go 1.25.5+ (to build
-Wavelength), `jq` and `openssl`, plus a [Tailscale](https://tailscale.com/)
-account if you want the public HTTPS address from step 6.
+**You need:** Linux with systemd, Node.js 20 or newer with `npm`, `openssl`,
+and a [Tailscale](https://tailscale.com/) account if you want the public
+HTTPS address from step 5.
 
-### 0. Get this repo
+### 1. Install
 
-The `contrib/` files used below come from here:
-
-```sh
-git clone https://github.com/hsdredgun/wavepos ~/wavepos
-```
-
-### 1. Run Wavelength on mainnet
-
-Build `waved` and `wavecli` (needs Go 1.25.5+; installs both to `~/go/bin`):
-
-```sh
-git clone https://github.com/lightninglabs/wavelength && cd wavelength
-make install-wavewalletrpc
-echo 'export PATH="$PATH:$HOME/go/bin"' >> ~/.bashrc && source ~/.bashrc
-```
-
-`waved` serves gRPC on `127.0.0.1:10029` (used by `wavecli`) and a REST
-gateway on `127.0.0.1:10031` (used by WavePos). Both are on by default.
-
-Create a wallet password file so `waved` can unlock itself after a reboot,
-then run it with the example service from this repo (adjust the path to your
-`wavepos` clone):
-
-```sh
-mkdir -p /root/.waved
-(umask 077; openssl rand -base64 32 > /root/.waved/mainnet-password.txt)
-cp ~/wavepos/contrib/waved.service /etc/systemd/system/
-systemctl daemon-reload && systemctl enable --now waved
-```
-
-Create the wallet. It prints a 24-word seed **once**: write it down on
-paper. It is an aezeed (LND-style) seed, not BIP39, so it only restores in
-Wavelength (`wavecli create --recover`), not in ordinary Bitcoin wallets.
-
-```sh
-wavecli create --wallet-password-file=/root/.waved/mainnet-password.txt
-```
-
-Mainnet is allowlisted. Run `wavecli getinfo` and submit your
-`identity_pubkey` through the access form linked from the
-[Networks & config](https://wavelength.lightning.engineering/concepts/networks-and-config/)
-docs. A new seed means a new identity, so don't recreate the wallet after
-you've been approved.
-
-`waved` must stay running. It refreshes your VTXOs for free before their
-batch expires (in the operator's free refresh window). If it's offline for
-that whole window, the operator may sweep the expired batch.
-
-### 2. Bake a receive-only macaroon
-
-```sh
-wavecli bakemacaroon \
-  uri:/wavewalletrpc.WalletService/Recv \
-  uri:/wavewalletrpc.WalletService/Status \
-  uri:/wavewalletrpc.WalletInspectionService/InspectActivity \
-  --save-to /root/.waved/pos.macaroon
-chmod 600 /root/.waved/pos.macaroon
-```
-
-### 3. Install
-
-Download a prebuilt binary from
+Download the binary and the helper from
 [Releases](https://github.com/hsdredgun/wavepos/releases) (Linux amd64 and
-arm64, checksums in `SHA256SUMS`), as in the quick start, or build it from
-your clone:
+arm64, checksums in `SHA256SUMS`):
 
 ```sh
-cd ~/wavepos && go build -o wavepos . && install -m 755 wavepos /usr/local/bin/wavepos
+cd /tmp
+base=https://github.com/hsdredgun/wavepos/releases/latest/download
+# Use wavepos-linux-arm64 on a Raspberry Pi
+curl -fLO $base/wavepos-linux-amd64 -fLO $base/spark-helper.tar.gz -fLO $base/SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS
+install -m 755 wavepos-linux-amd64 /usr/local/bin/wavepos
+tar xzf spark-helper.tar.gz -C /opt
+cd /opt/spark-helper && npm install --omit=dev
 ```
 
-### 4. Shop key (optional, recommended)
+Or build from a clone: `go build -o wavepos .` and copy the `spark-helper`
+folder to `/opt/spark-helper`.
 
-If the POS is reachable from the internet, lock it with a shared key:
+### 2. Create the wallet
+
+```sh
+mkdir -m 700 -p /root/.spark-pos
+cd /opt/spark-helper && node spark-helper.mjs new
+```
+
+This writes a 12-word BIP39 seed to `/root/.spark-pos/mnemonic`. **Write
+those words down on paper**: they are the wallet. To use an existing Spark
+wallet instead, put its 12 words in that file (`chmod 600`). Only one
+program may use a seed at a time.
+
+### 3. Keys
+
+The shop key opens the till; the owner key opens the dashboard as well.
+Make both:
 
 ```sh
 (umask 077; openssl rand -hex 16 > /root/.wavepos-key)
+(umask 077; openssl rand -hex 16 > /root/.wavepos-owner-key)
 ```
 
-Open `https://<your-pos>/?k=<key>` once on the till and add it to the home
-screen. Staff just tap the icon. Anyone without the key sees `Locked`.
+Open `https://<your-pos>/?k=<shop key>` once on the till and add it to the
+home screen. Staff just tap the icon. Open
+`https://<your-pos>/dashboard?o=<owner key>` on your own phone or laptop.
+Anyone without a key sees `Locked`.
 
-### 5. Run it with systemd
+Keep the owner link to yourself: with paying turned on (step 7), it can
+send money out up to your daily limit. If it leaks, write a new owner key
+and restart WavePos.
+
+### 4. Run both with systemd
+
+Install the example service files from this repo's `contrib/` folder:
 
 ```sh
-cp ~/wavepos/contrib/wavepos.service /etc/systemd/system/
-systemctl daemon-reload && systemctl enable --now wavepos
+cd /etc/systemd/system
+raw=https://raw.githubusercontent.com/hsdredgun/wavepos/main/contrib
+curl -fLO $raw/spark-helper.service -fLO $raw/wavepos.service
 ```
 
-If you made a shop key in step 4, add it to the `ExecStart=` line in
-`/etc/systemd/system/wavepos.service` (see "Changing settings" below):
+Add your keys to the `ExecStart=` line in
+`/etc/systemd/system/wavepos.service` (see [Settings](#settings)):
 
 ```
+ExecStart=/usr/local/bin/wavepos \
+  -listen 127.0.0.1:8080 \
   -currency AUD \
-  -key-file /root/.wavepos-key
+  -key-file /root/.wavepos-key \
+  -owner-key-file /root/.wavepos-owner-key
 ```
-
-#### Changing settings
-
-Settings are flags on the `ExecStart=` line of
-`/etc/systemd/system/wavepos.service`. A flag you leave out uses its
-default. For example, to take US dollars instead of Australian dollars,
-change `-currency AUD` to `-currency USD`:
 
 ```sh
-nano /etc/systemd/system/wavepos.service   # edit the ExecStart= line
-systemctl daemon-reload && systemctl restart wavepos
+systemctl daemon-reload && systemctl enable --now spark-helper wavepos
 ```
 
-To put your shop name in the invoice memo, add a line such as
-`-memo "Joe's Coffee" \` the same way.
+Try it at `http://127.0.0.1:8080` on the machine itself. To reach it from
+other devices on your network, change `-listen` to `:8080`.
 
-All flags:
-
-| Flag | Default | |
-|---|---|---|
-| `-listen` | `127.0.0.1:8080` | Use `:8080` to also allow LAN access |
-| `-macaroon` | (required) | The receive-only macaroon |
-| `-currency` | `AUD` | A currency with cents that Coinbase/Kraken quote against BTC (USD, EUR, GBP…). Currencies without decimals, such as JPY or KRW, aren't supported yet |
-| `-memo` | empty | Prefix for the invoice memo. Payers can read it, so leave it empty if you'd rather not name your shop |
-| `-key-file` | empty | Shop key file; empty leaves the POS unlocked |
-| `-icon` | empty | Your logo as a PNG (180×180 works best), shown in the browser tab and as the home-screen icon |
-| `-max-invoice-sats` | `50000` | Operator `max_vtxo_amount` |
-| `-max-balance-sats` | `300000` | Operator `max_user_balance` |
-| `-waved` | `http://127.0.0.1:10031` | `waved` REST gateway |
-
-### 6. Put it online with Tailscale Funnel
+### 5. Put it online with Tailscale Funnel
 
 [Funnel](https://tailscale.com/kb/1223/funnel) gives you a public
 `https://<machine>.<tailnet>.ts.net` address with a real certificate. You
@@ -240,48 +167,136 @@ lxc.cgroup2.devices.allow: c 10:200 rwm
 lxc.mount.entry: /dev/net/tun dev/net/tun none bind,create=file
 ```
 
-### 7. Auto-sweep to cold storage
+### 6. Auto-sweep to cold storage
 
-Edit the settings at the top of `contrib/wave-sweep.sh`: `ADDR` (your
-cold-storage address, required), the thresholds if you like, and `D` /
-`WAVECLI` if your `waved` data or `wavecli` live somewhere else. Then run:
+spark-helper can move the whole balance to an on-chain address once it's
+worth more than a set amount. Add a drop-in:
 
 ```sh
-cd ~/wavepos
-install -m 755 contrib/wave-sweep.sh /usr/local/bin/wave-sweep.sh
-cp contrib/wave-sweep.service contrib/wave-sweep.timer /etc/systemd/system/
-systemctl daemon-reload && systemctl enable --now wave-sweep.timer
+mkdir -p /etc/systemd/system/spark-helper.service.d
+cat > /etc/systemd/system/spark-helper.service.d/sweep.conf <<'EOF'
+[Service]
+Environment=SWEEP_ADDRESS=bc1q...your-address...
+Environment=SWEEP_THRESHOLD_FIAT=500
+Environment=SWEEP_CURRENCY=AUD
+Environment=SWEEP_MAX_FEE_PPM=1000
+Environment=SWEEP_AT=03:00
+Environment=TZ=Europe/London
+EOF
+systemctl daemon-reload && systemctl restart spark-helper
+journalctl -u spark-helper -n 5 --no-pager
 ```
 
-Every 2 minutes it checks the confirmed balance. From 150k sats it previews a
-cooperative exit and sweeps everything if the fee is under 2,000 ppm. From
-250k sats it accepts up to 10,000 ppm, so the wallet never fills up. The
-operator sets the exit fee; a single-VTXO exit cost about 285 sats in
-testing.
+Check that the address in the log line matches your wallet's, character for
+character. A wrong address sends everything where you can't get it back.
 
-The sweep uses the admin macaroon and runs separately from the POS, so the
-web-facing process never holds spending rights.
+| Variable | Default | |
+|---|---|---|
+| `SWEEP_ADDRESS` | empty (off) | On-chain address to sweep to |
+| `SWEEP_THRESHOLD_FIAT` | `0` | Sweep once the balance is worth this much in `SWEEP_CURRENCY` |
+| `SWEEP_CURRENCY` | `AUD` | |
+| `SWEEP_THRESHOLD_SATS` | `1000000` | Used instead when `SWEEP_THRESHOLD_FIAT` is 0 |
+| `SWEEP_MAX_FEE_PPM` | `2000` | Skip the sweep if the fee is higher than this share of the amount (1000 ppm = 0.1%) |
+| `SWEEP_SPEED` | `SLOW` | `FAST`, `MEDIUM` or `SLOW` |
+| `SWEEP_AT` | empty | Check once a day at this local time (`HH:MM`); set `TZ` for the time zone |
+| `SWEEP_EVERY_MIN` | `10` | Check this often instead, when `SWEEP_AT` is empty |
+
+The sweep waits while a customer may be paying, and never runs during a
+payment from the dashboard. Its last result shows on the dashboard.
+
+### 7. Paying invoices from the dashboard (optional)
+
+Off by default. To turn it on, set limits in sats:
+
+```sh
+cat > /etc/systemd/system/spark-helper.service.d/pay.conf <<'EOF'
+[Service]
+Environment=PAY_MAX_SATS=300000
+Environment=PAY_DAILY_SATS=500000
+EOF
+systemctl daemon-reload && systemctl restart spark-helper
+```
+
+A **Pay invoice** button then appears on the dashboard's Balance tile. Paste
+an invoice, check the amount, fee and description, and confirm. It can also
+record the payment as tips paid to staff.
+
+| Variable | Default | |
+|---|---|---|
+| `PAY_MAX_SATS` | `0` (off) | Largest single payment |
+| `PAY_DAILY_SATS` | `PAY_MAX_SATS` | Most paid in any 24 hours, fees included |
+| `PAY_MAX_FEE_PPM` | `10000` | Fee cap as a share of the amount (never under 50 sats) |
+
+Safeguards:
+
+- Only the owner key reaches the pay routes; with no owner key set, paying
+  is refused.
+- The same invoice can never be paid twice. Every attempt at one invoice
+  goes out as the same Spark transfer, so a retry after an error or a
+  restart can't pay it again.
+- Invoices without an amount, expired ones and ones for another network are
+  refused.
+- spark-helper keeps a log of payments in `payments.json` next to the seed,
+  so the daily limit holds across restarts.
+
+## Settings
+
+WavePos settings are flags on the `ExecStart=` line of
+`/etc/systemd/system/wavepos.service`. A flag you leave out uses its default.
+After a change:
+
+```sh
+systemctl daemon-reload && systemctl restart wavepos
+```
+
+| Flag | Default | |
+|---|---|---|
+| `-listen` | `127.0.0.1:8080` | Use `:8080` to also allow LAN access |
+| `-currency` | `AUD` | A currency with cents that Coinbase/Kraken quote against BTC (USD, EUR, GBP…). Currencies without decimals, such as JPY or KRW, aren't supported yet |
+| `-memo` | empty | Prefix for the invoice memo. Payers can read it, so leave it empty if you'd rather not name your shop |
+| `-key-file` | empty | Shop key file; empty leaves the till unlocked |
+| `-owner-key-file` | empty | Owner key file; empty lets the shop key open the dashboard |
+| `-tips` | `5,10,15` | Tip percentages after Charge (up to 4; a Custom button is always added), or `off` |
+| `-max-bill` | `1000` | Largest bill in whole currency units, against fat-fingered amounts |
+| `-data-dir` | `/var/lib/wavepos` | Where the tip payout ledger is kept |
+| `-icon` | empty | Your logo as a PNG (180×180 works best), shown in the browser tab and as the home-screen icon |
+| `-spark` | `http://127.0.0.1:10040` | spark-helper's address |
+
+spark-helper's own settings are environment variables: `SPARK_HELPER_PORT`
+(`10040`), `SPARK_MNEMONIC_FILE` (`/root/.spark-pos/mnemonic`), plus the
+sweep and pay ones above.
+
+## Tips
+
+Each invoice memo ends with the sale and the tip, for example
+`40.00 AUD + tip 5.00 AUD`. The dashboard adds the tips up and subtracts
+every payout you record with **Mark tips paid** (cash, Lightning or other),
+or that a dashboard payment recorded for you. What's left is **Tips owed to
+staff**. A tip can't be more than the sale (or 20.00 on small sales), so a
+slip of the finger can't charge a customer double.
 
 ## Troubleshooting
 
 | Symptom | Cause and fix |
 |---|---|
-| Red alert: "overpaid" or "paid on it afterwards" | A customer paid an old QR as well as the new one, or paid after the bill was cancelled. The money is in the wallet: refund them (from `wavecli`), or count it towards what they owe, then tap Done. |
-| "Lost track of the bill (server restarted)" | Bills live in WavePos's memory. After a restart, check `wavecli activity` to see which parts were paid before charging again. |
-| Page says `Locked` | The link is missing `?k=<key>`. Open the full link once and re-add it to the home screen. |
+| Red alert: "overpaid" or "paid on it afterwards" | A customer paid an old QR as well as the new one, or paid after the bill was cancelled. The money is in the wallet: refund them, or count it towards what they owe, then tap Done. |
+| Red alert: Spark couldn't move a payment into the wallet | The customer paid, but the transfer to the wallet failed. Check `journalctl -u spark-helper` and the wallet before refunding. |
+| "Lost track of the bill (server restarted)" | Bills live in WavePos's memory. Check the dashboard's payment list to see what was paid before charging again. |
+| Page says `Locked` | The link is missing `?k=<key>` (till) or `?o=<key>` (dashboard). Open the full link once and re-add it to the home screen. |
+| `spark-helper unreachable` | Check `systemctl status spark-helper` and its log. |
 | Funnel address doesn't load ("server not found") | A new Funnel name can take up to half an hour to reach public DNS. Check with `dig +short <name>.ts.net @1.1.1.1`. Once that prints an IP, toggle the tablet's Wi-Fi to clear its cached "not found". |
-| `waved` won't start: `$HOME is not defined` | systemd doesn't set `HOME` for root services. Add `Environment=HOME=/root` (as in `contrib/waved.service`). |
-| `waved unreachable` on the till | `waved` is down or still locked. Check `systemctl status waved`, and that `--wallet.password_file` points at the right file. |
 | `No BTC/<currency> rate` | The machine can't reach Coinbase or Kraken, or neither quotes your currency code. |
-| "Bill too big for the wallet right now" | The bill plus the current balance would pass `max_user_balance`. Wait a few minutes for the sweep, or lower `THRESHOLD` in `wave-sweep.sh`. |
-| A small payment shows as credit, not balance | Normal below the operator's 1,000 sat VTXO floor. Credit turns into a VTXO once it passes 1,000. |
-| Sweep log says `not sweeping` | The exit fee was above your ppm limit. It retries every 2 minutes; the fee in ppm drops as the balance grows. |
-| After a power cut the POS stays down | The machine or container doesn't start on boot. On Proxmox: `pct set <id> --onboot 1`. Keep this on: `waved` must run to refresh your VTXOs before they expire. |
+| Sweep note says `not sweeping` | The fee was above `SWEEP_MAX_FEE_PPM`. It tries again at the next check; the fee as a share drops as the balance grows. |
+| Pay says "Not sure it went through" | Spark didn't confirm either way. Wait a minute and press Pay again: it reuses the same transfer, so it can't pay twice. |
+| After a power cut the POS stays down | The machine or container doesn't start on boot. On Proxmox: `pct set <id> --onboot 1`. |
 
-Spending from the wallet by hand with `wavecli send`: the change must be
-either 0 or at least 1,000 sats, or the send fails before it starts. To
-empty the wallet over Lightning, size the invoice so the `--dry-run` shows
-`expected_total_outflow_sat` equal to your balance.
+## Upgrading from v0.2 (Wavelength)
+
+v0.3 replaces Wavelength with Spark, which has no per-payment or balance
+limits, so bills are no longer split. Empty the Wavelength wallet first,
+then follow the setup above. `-waved`, `-macaroon`, `-max-invoice-sats` and
+`-max-balance-sats` are gone, and `wave-sweep` is replaced by spark-helper's
+own sweep.
 
 ## License
 
