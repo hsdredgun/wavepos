@@ -162,7 +162,7 @@
 
   <dialog id="po-dialog">
     <h3>Mark tips paid</h3>
-    <label for="po-amount">Amount paid to staff</label>
+    <label for="po-amount" id="po-amount-label">Amount paid to staff</label>
     <input id="po-amount" type="number" inputmode="decimal" min="0.01" step="0.01">
     <label for="po-method">How</label>
     <select id="po-method">
@@ -193,7 +193,7 @@
       <div class="kv total"><span>Total</span><span id="pay-total"></span></div>
       <div class="kv"><span>Description</span><span id="pay-memo"></span></div>
       <label class="check"><input type="checkbox" id="pay-tip" checked>
-        Record as tips paid to staff</label>
+        <span id="pay-tip-label">Record as tips paid to staff</span></label>
       <input id="pay-tip-amt" type="number" inputmode="decimal" min="0.01" step="0.01"
         aria-label="Tip payout amount">
     </div>
@@ -421,6 +421,7 @@ async function post(path, body) {
 }
 
 $('tips-pay').addEventListener('click', () => {
+  $('po-amount-label').textContent = `Amount paid to staff, in ${currency} (not sats)`;
   $('po-amount').value = owed > 0 ? owed.toFixed(2) : '';
   $('po-note').value = '';
   $('po-err').textContent = '';
@@ -518,6 +519,7 @@ async function payCheck() {
   const price = data?.btc_price || 0;
   $('pay-tip-amt').value = price ? (quote.amount_sat / 1e8 * price).toFixed(2) : '';
   $('pay-tip').checked = true;
+  $('pay-tip-label').textContent = `Record as tips paid to staff, in ${currency}:`;
   $('pay-tip-amt').disabled = false;
   payShow(2);
 }
