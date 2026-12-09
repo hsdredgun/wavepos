@@ -544,7 +544,9 @@ async function paySend() {
     try { r = { ...r, ...await post('/api/pay/status', { hash: quote.hash }) }; } catch {}
   }
   if (r.status === 'paid') {
-    let detail = `${withFiat(quote.amount_sat)} sent, fee ${sats(r.fee_sat ?? quote.fee_sat)} sats.`;
+    const fee = r.fee_sat ? `fee ${sats(r.fee_sat)} sats`
+      : `fee up to ${sats(quote.fee_sat)} sats (the payments list shows the exact fee)`;
+    let detail = `${withFiat(quote.amount_sat)} sent, ${fee}.`;
     if (tipCents > 0) {
       try {
         const note = (quote.memo ? quote.memo + ' · ' : '') + sats(quote.amount_sat) + ' sats';

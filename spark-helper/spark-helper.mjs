@@ -355,6 +355,14 @@ function sendStatus(s) {
   return "pending";
 }
 
+// noteFee records the fee Spark charged. Spark reports 0 until it has
+// worked the fee out, so a 0 is ignored: fee_sat keeps the cap the payment
+// went out with (what the daily limit counts), fee_paid the real fee.
+function noteFee(p, fee) {
+  const f = safeSats(fee);
+  if (f > 0) p.fee_sat = p.fee_paid = f;
+}
+
 async function payQuote({ invoice }) {
   const inv = parseInvoice(invoice);
   checkPay(inv, 0);
@@ -412,12 +420,12 @@ async function paySend({ invoice, max_fee_sat }) {
       p.request_id = r.id;
       p.spark_status = r.status;
       p.status = sendStatus(r.status);
-      if (r.fee) p.fee_sat = safeSats(r.fee);
+      noteFee(p, r.fee);
     } else {
       p.status = "paid"; // went over Spark directly, already settled
     }
     log(`pay: ${inv.hash} ${p.status} (${p.spark_status ?? "spark transfer"})`);
-    return { status: p.status, hash: inv.hash, fee_sat: p.fee_sat };
+    return { status: p.status, hash: inv.hash, fee_sat: p.fee_paid ?? null };
   } catch (e) {
     // The payment may or may not have gone out. Paying the same invoice
     // again reuses the transfer id, so it settles this attempt instead.
@@ -440,7 +448,7 @@ async function payStatus({ hash }) {
     if (r) {
       p.spark_status = r.status;
       p.status = sendStatus(r.status);
-      if (r.fee) p.fee_sat = safeSats(r.fee);
+      noteFee(p, r.fee);
       if (p.status !== "pending") {
         log(`pay: ${hash} ${p.status} (${r.status})`);
         historyCache = null;
@@ -448,7 +456,7 @@ async function payStatus({ hash }) {
       }
     }
   }
-  return { status: p.status, fee_sat: p.fee_sat, spark_status: p.spark_status ?? null };
+  return { status: p.status, fee_sat: p.fee_paid ?? null, spark_status: p.spark_status ?? null };
 }
 
 function send(res, code, v) {
