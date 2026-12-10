@@ -3,6 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Takings">
 <title>WavePos dashboard</title>
 <link rel="icon" type="image/png" href="/icon.png">
 <link rel="apple-touch-icon" href="/icon.png">
@@ -525,8 +528,10 @@ async function payCheck() {
   }
   quote.invoice = invoice;
   $('pay-amt').textContent = withFiat(quote.amount_sat);
-  $('pay-fee').textContent = sats(quote.fee_sat) + ' sats';
-  $('pay-total').textContent = withFiat(quote.amount_sat + quote.fee_sat);
+  $('pay-fee').textContent = quote.spark_direct
+    ? `none: Spark to Spark (${sats(quote.fee_sat)} only if it falls back to Lightning)`
+    : sats(quote.fee_sat) + ' sats';
+  $('pay-total').textContent = withFiat(quote.amount_sat + (quote.spark_direct ? 0 : quote.fee_sat));
   $('pay-memo').textContent = quote.memo || '(none)';
   const price = data?.btc_price || 0;
   // Record at most what's owed; with nothing owed, the box starts unticked.
@@ -565,7 +570,8 @@ async function paySend() {
     try { r = { ...r, ...await post('/api/pay/status', { hash: quote.hash }) }; } catch {}
   }
   if (r.status === 'paid') {
-    const fee = r.fee_sat ? `fee ${sats(r.fee_sat)} sats`
+    const fee = r.fee_sat === 0 ? 'Spark to Spark, no fee'
+      : r.fee_sat ? `fee ${sats(r.fee_sat)} sats`
       : `fee up to ${sats(quote.fee_sat)} sats (the payments list shows the exact fee)`;
     let detail = `${withFiat(quote.amount_sat)} sent, ${fee}.`;
     if (tipCents > 0) {

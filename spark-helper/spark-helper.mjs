@@ -298,6 +298,16 @@ function invoiceMemo(inv) {
   }
 }
 
+// Invoices made by a Spark wallet carry the receiver's Spark identity, as a
+// fallback address or as a route hint on this channel id. The SDK then pays
+// them Spark to Spark, which is free, instead of over Lightning.
+const SPARK_HINT_SCID = "f42400f424000001";
+function sparkReceiver(d) {
+  if (d.sections.some((s) => s.name === "fallback_address")) return true;
+  return (d.route_hints || []).some((hops) =>
+    (hops || []).some((h) => h.short_channel_id === SPARK_HINT_SCID));
+}
+
 function parseInvoice(raw) {
   if (typeof raw !== "string") bad("invoice required");
   const invoice = raw.trim().replace(/^lightning:/i, "").replace(/\s+/g, "").toLowerCase();
@@ -318,7 +328,8 @@ function parseInvoice(raw) {
   const expires = (created + (d.expiry ?? 3600)) * 1000;
   if (expires < Date.now() + 30_000) bad("that invoice has expired: ask for a new one");
   if (!/^[0-9a-f]{64}$/.test(d.payment_hash || "")) bad("invoice has no payment hash");
-  return { invoice, sats, hash: d.payment_hash, memo: d.description || "", expires };
+  return { invoice, sats, hash: d.payment_hash, memo: d.description || "", expires,
+    spark: sparkReceiver(d) };
 }
 
 // checkPay refuses a payment the limits or the pay log don't allow.
@@ -386,6 +397,9 @@ async function payQuote({ invoice }) {
     expires_at: new Date(inv.expires).toISOString(),
     available_sat: avail,
     daily_left_sat: PAY_DAILY_SATS - usedToday(inv.hash),
+    // fee_sat stays the Lightning fee: the SDK falls back to Lightning if
+    // the Spark details don't check out, so the cap must cover that.
+    spark_direct: inv.spark,
   };
 }
 
@@ -415,6 +429,7 @@ async function paySend({ invoice, max_fee_sat }) {
       invoice: inv.invoice,
       maxFeeSats: max_fee_sat,
       transferId: p.transfer_id,
+      preferSpark: true, // free Spark transfer when the invoice allows it
     });
     if (typeof r?.status === "string" && "encodedInvoice" in r) {
       p.request_id = r.id;
@@ -422,7 +437,9 @@ async function paySend({ invoice, max_fee_sat }) {
       p.status = sendStatus(r.status);
       noteFee(p, r.fee);
     } else {
-      p.status = "paid"; // went over Spark directly, already settled
+      p.status = "paid"; // went Spark to Spark: done, and free
+      p.fee_sat = p.fee_paid = 0;
+      p.spark_status = "SPARK_TRANSFER";
     }
     log(`pay: ${inv.hash} ${p.status} (${p.spark_status ?? "spark transfer"})`);
     return { status: p.status, hash: inv.hash, fee_sat: p.fee_paid ?? null };
