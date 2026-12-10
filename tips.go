@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +43,35 @@ func parseTips(s string) ([]int, error) {
 // sale amount itself, or 20.00 on small sales.
 func maxTip(sale int64) int64 {
 	return max(sale, 2000)
+}
+
+// tipMemo matches the end of a till memo with a tip, such as
+// "40.00 AUD + tip 5.00 AUD". The dashboard parses the same format.
+var tipMemo = regexp.MustCompile(`\d+\.\d\d [A-Z]{3} \+ tip (\d+)\.(\d\d) [A-Z]{3}$`)
+
+// histPayment is the part of a spark-helper history entry tips need.
+type histPayment struct {
+	Kind      string `json:"kind"`
+	Direction string `json:"direction"`
+	Status    string `json:"status"`
+	Memo      string `json:"memo"`
+}
+
+// tipsTaken adds up the tips in every completed incoming sale, the same way
+// the dashboard does.
+func tipsTaken(ps []histPayment) int64 {
+	var sum int64
+	for _, p := range ps {
+		if p.Kind != "lightning" || p.Direction != "in" || p.Status != "done" {
+			continue
+		}
+		if m := tipMemo.FindStringSubmatch(p.Memo); m != nil {
+			whole, _ := strconv.ParseInt(m[1], 10, 64)
+			cents, _ := strconv.ParseInt(m[2], 10, 64)
+			sum += whole*100 + cents
+		}
+	}
+	return sum
 }
 
 // payout records tips paid out to staff, so the dashboard can show what is
@@ -99,7 +129,9 @@ func (st *payoutStore) all() []payout {
 	return append([]payout{}, st.list...)
 }
 
-func (st *payoutStore) add(cents int64, method, note string) (payout, error) {
+// add records a payout of at most what is owed: taken (all tips ever)
+// minus the payouts already recorded. Tips owed can't go below zero.
+func (st *payoutStore) add(cents int64, method, note string, taken int64) (payout, error) {
 	if cents <= 0 || cents > 100_000_000 {
 		return payout{}, errors.New("payout amount must be positive")
 	}
@@ -118,6 +150,13 @@ func (st *payoutStore) add(cents int64, method, note string) (payout, error) {
 
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	owed := taken
+	for _, q := range st.list {
+		owed -= q.Cents
+	}
+	if cents > owed {
+		return payout{}, &overOwed{owed: max(owed, 0)}
+	}
 	st.list = append(st.list, p)
 	if err := st.save(); err != nil {
 		st.list = st.list[:len(st.list)-1]
@@ -143,6 +182,16 @@ func (st *payoutStore) remove(id string) error {
 	return errors.New("no such payout")
 }
 
+// overOwed refuses a payout bigger than the tips owed.
+type overOwed struct{ owed int64 }
+
+func (e *overOwed) Error() string {
+	if e.owed == 0 {
+		return "no tips are owed right now"
+	}
+	return fmt.Sprintf("only %d.%02d of tips is owed", e.owed/100, e.owed%100)
+}
+
 func (s *server) handlePayout(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
@@ -157,7 +206,18 @@ func (s *server) handlePayout(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	p, err := s.payouts.add(req.Cents, req.Method, req.Note)
+	var hist struct {
+		Payments []histPayment `json:"payments"`
+	}
+	if err := s.spark.call(r.Context(), "/v1/history", map[string]any{}, &hist); err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	p, err := s.payouts.add(req.Cents, req.Method, req.Note, tipsTaken(hist.Payments))
+	var over *overOwed
+	if errors.As(err, &over) && over.owed > 0 {
+		err = fmt.Errorf("only %s of tips is owed", fmtCents(over.owed, s.rate.currency))
+	}
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return

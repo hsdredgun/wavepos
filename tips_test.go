@@ -39,24 +39,46 @@ func TestMaxTip(t *testing.T) {
 	}
 }
 
+func TestTipsTaken(t *testing.T) {
+	ps := []histPayment{
+		{"lightning", "in", "done", "40.00 AUD + tip 5.00 AUD"},
+		{"lightning", "in", "done", "Shop · 0.50 AUD + tip 0.03 AUD"},
+		{"lightning", "in", "done", "12.50 AUD"},
+		{"lightning", "in", "pending", "10.00 AUD + tip 1.00 AUD"},
+		{"lightning", "out", "done", "10.00 AUD + tip 1.00 AUD"},
+		{"lightning", "in", "done", "test"},
+	}
+	if got := tipsTaken(ps); got != 503 {
+		t.Errorf("tipsTaken = %d, want 503", got)
+	}
+}
+
 func TestPayoutStore(t *testing.T) {
 	dir := t.TempDir()
 	st, err := openPayouts(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := st.add(500, "cash", "Friday")
+	const taken = 1000
+	a, err := st.add(500, "cash", "Friday", taken)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.add(300, "lightning", ""); err != nil {
+	if _, err := st.add(300, "lightning", "", taken); err != nil {
 		t.Fatal(err)
+	}
+	// 200 is left; tips owed can't go below zero.
+	if _, err := st.add(201, "cash", "", taken); err == nil || err.Error() != "only 2.00 of tips is owed" {
+		t.Errorf("over-payout: %v", err)
+	}
+	if _, err := st.add(1, "cash", "", 0); err == nil || err.Error() != "no tips are owed right now" {
+		t.Errorf("nothing owed: %v", err)
 	}
 	for _, bad := range []struct {
 		c int64
 		m string
 	}{{0, "cash"}, {-5, "cash"}, {100, "bitcoin"}} {
-		if _, err := st.add(bad.c, bad.m, ""); err == nil {
+		if _, err := st.add(bad.c, bad.m, "", taken); err == nil {
 			t.Errorf("add(%d, %q) accepted", bad.c, bad.m)
 		}
 	}

@@ -296,11 +296,17 @@ function render(d) {
   const payouts = d.payouts || [];
   const paidOut = payouts.reduce((a, p) => a + p.cents, 0) / 100;
   const allTips = tipSum(sales);
-  owed = Math.round((allTips - paidOut) * 100) / 100;
+  // Tips owed never goes below zero. WavePos refuses payouts above what's
+  // owed, but a ledger from before that check can hold too much.
+  const diff = Math.round((allTips - paidOut) * 100) / 100;
+  owed = Math.max(0, diff);
   $('tips-owed').textContent = money(owed);
   const last = payouts.length ? payouts[payouts.length - 1] : null;
   $('tips-sub').textContent = `All-time tips ${money(allTips)} · paid out ${money(paidOut)}` +
-    (last ? ` · last ${when(last.time)}` : '');
+    (last ? ` · last ${when(last.time)}` : '') +
+    (diff < 0 ? `. Payouts are ${money(-diff)} more than the tips taken: ` +
+      'delete the wrong one under Tip payouts.' : '');
+  if (diff < 0) $('payouts').open = true;
   renderPayouts(payouts);
   payCfg = d.balance.pay || null;
   $('pay-btn').hidden = !payCfg;
@@ -423,14 +429,20 @@ async function post(path, body) {
 $('tips-pay').addEventListener('click', () => {
   $('po-amount-label').textContent = `Amount paid to staff, in ${currency} (not sats)`;
   $('po-amount').value = owed > 0 ? owed.toFixed(2) : '';
+  $('po-amount').max = owed.toFixed(2);
   $('po-note').value = '';
-  $('po-err').textContent = '';
+  $('po-err').textContent = owed > 0 ? '' : 'No tips are owed right now.';
+  $('po-save').disabled = !(owed > 0);
   $('po-dialog').showModal();
 });
 $('po-cancel').addEventListener('click', () => $('po-dialog').close());
 $('po-save').addEventListener('click', async () => {
   const cents = Math.round(Number($('po-amount').value) * 100);
   if (!(cents > 0)) { $('po-err').textContent = 'Enter the amount you paid.'; return; }
+  if (cents > Math.round(owed * 100)) {
+    $('po-err').textContent = `Only ${money(owed)} of tips is owed.`;
+    return;
+  }
   $('po-save').disabled = true;
   try {
     await post('/api/tips/payout', { cents, method: $('po-method').value,
@@ -517,15 +529,24 @@ async function payCheck() {
   $('pay-total').textContent = withFiat(quote.amount_sat + quote.fee_sat);
   $('pay-memo').textContent = quote.memo || '(none)';
   const price = data?.btc_price || 0;
-  $('pay-tip-amt').value = price ? (quote.amount_sat / 1e8 * price).toFixed(2) : '';
-  $('pay-tip').checked = true;
-  $('pay-tip-label').textContent = `Record as tips paid to staff, in ${currency}:`;
-  $('pay-tip-amt').disabled = false;
+  // Record at most what's owed; with nothing owed, the box starts unticked.
+  const worth = price ? quote.amount_sat / 1e8 * price : owed;
+  $('pay-tip-amt').value = owed > 0 ? Math.min(worth, owed).toFixed(2) : '';
+  $('pay-tip-amt').max = owed.toFixed(2);
+  $('pay-tip').checked = owed > 0;
+  $('pay-tip').disabled = !(owed > 0);
+  $('pay-tip-label').textContent = owed > 0
+    ? `Record as tips paid to staff (${money(owed)} owed), in ${currency}:`
+    : 'No tips owed, so this isn\u2019t recorded as a tip payout.';
+  $('pay-tip-amt').disabled = !(owed > 0);
   payShow(2);
 }
 
 async function paySend() {
   const tipCents = $('pay-tip').checked ? Math.round(Number($('pay-tip-amt').value) * 100) : 0;
+  if (tipCents > Math.round(owed * 100)) {
+    throw new Error(`Only ${money(owed)} of tips is owed.`);
+  }
   if ($('pay-tip').checked && !(tipCents > 0)) {
     throw new Error('Enter the tip amount to record, or untick the box.');
   }
