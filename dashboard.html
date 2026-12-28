@@ -84,9 +84,7 @@
   dialog .row { display: flex; gap: 10px; margin-top: 18px; }
   dialog .row button { flex: 1; padding: 12px; border: 0; border-radius: 10px; font-size: 16px;
     font-weight: 700; cursor: pointer; }
-  #po-save { background: var(--accent); color: #111; }
-  #po-cancel { background: var(--line); color: var(--text); }
-  #po-err, #pay-err { color: var(--bad); font-size: 13px; min-height: 18px; margin-top: 8px; }
+  #pay-err { color: var(--bad); font-size: 13px; min-height: 18px; margin-top: 8px; }
   dialog textarea { width: 100%; padding: 10px; border-radius: 10px; resize: vertical;
     border: 1px solid var(--line); background: var(--bg); color: var(--text);
     font: 13px ui-monospace, monospace; word-break: break-all; }
@@ -95,9 +93,12 @@
   .kv span:first-child { color: var(--muted); }
   .kv span:last-child { text-align: right; word-break: break-word; }
   .kv.total { font-weight: 700; font-size: 17px; }
-  dialog label.check { display: flex; align-items: center; gap: 8px; color: var(--text);
-    font-size: 15px; margin-top: 16px; }
-  dialog label.check input { width: auto; }
+  #pay-ask { text-align: center; padding: 4px 0 8px; }
+  #pay-ask .big { font-size: 28px; font-weight: 700; margin: 6px 0 2px; }
+  #pay-ask .note { color: var(--muted); font-size: 14px; }
+  #pay-ask button { margin-top: 8px; padding: 6px 12px; border: 0; border-radius: 8px;
+    background: var(--line); color: var(--text); cursor: pointer; }
+  #pay-tipnote { color: var(--ok); font-size: 15px; margin-top: 14px; }
   #pay-go { background: var(--accent); color: #111; }
   #pay-cancel { background: var(--line); color: var(--text); }
   #pay-result { font-size: 18px; font-weight: 700; text-align: center; padding: 12px 0 4px; }
@@ -144,7 +145,7 @@
       <div class="label">Tips owed to staff</div>
       <div class="value" id="tips-owed">–</div>
       <div class="sub" id="tips-sub"></div>
-      <button id="tips-pay">Mark tips paid</button>
+      <button id="tips-send" hidden>Pay tips</button>
     </div>
     <div class="tile">
       <div class="label">Next sweep to L1</div>
@@ -163,28 +164,15 @@
     </table>
   </details>
 
-  <dialog id="po-dialog">
-    <h3>Mark tips paid</h3>
-    <label for="po-amount" id="po-amount-label">Amount paid to staff</label>
-    <input id="po-amount" type="number" inputmode="decimal" min="0.01" step="0.01">
-    <label for="po-method">How</label>
-    <select id="po-method">
-      <option value="cash">Cash</option>
-      <option value="lightning">Lightning</option>
-      <option value="other">Other</option>
-    </select>
-    <label for="po-note">Note (optional)</label>
-    <input id="po-note" type="text" maxlength="200" placeholder="e.g. Friday shift">
-    <div id="po-err"></div>
-    <div class="row">
-      <button id="po-cancel">Cancel</button>
-      <button id="po-save">Save</button>
-    </div>
-  </dialog>
-
   <dialog id="pay-dialog">
-    <h3>Pay a Lightning invoice</h3>
+    <h3 id="pay-title">Pay a Lightning invoice</h3>
     <div id="pay-step1">
+      <div id="pay-ask" hidden>
+        <div class="note">Ask your staff for an invoice of</div>
+        <div class="big" id="pay-ask-sats"></div>
+        <div class="note" id="pay-ask-fiat"></div>
+        <button id="pay-ask-copy" type="button">Copy amount</button>
+      </div>
       <label for="pay-inv">Paste the invoice</label>
       <textarea id="pay-inv" rows="5" placeholder="lnbc…" autocomplete="off"
         autocapitalize="off" spellcheck="false"></textarea>
@@ -195,10 +183,7 @@
       <div class="kv"><span>Fee, at most</span><span id="pay-fee"></span></div>
       <div class="kv total"><span>Total</span><span id="pay-total"></span></div>
       <div class="kv"><span>Description</span><span id="pay-memo"></span></div>
-      <label class="check"><input type="checkbox" id="pay-tip" checked>
-        <span id="pay-tip-label">Record as tips paid to staff</span></label>
-      <input id="pay-tip-amt" type="number" inputmode="decimal" min="0.01" step="0.01"
-        aria-label="Tip payout amount">
+      <div id="pay-tipnote" hidden></div>
     </div>
     <div id="pay-step3" hidden>
       <div id="pay-result"></div>
@@ -305,7 +290,9 @@ function render(d) {
   owed = Math.max(0, diff);
   $('tips-owed').textContent = money(owed);
   const last = payouts.length ? payouts[payouts.length - 1] : null;
-  $('tips-sub').textContent = `All-time tips ${money(allTips)} · paid out ${money(paidOut)}` +
+  const owedSats = owedInSats(price);
+  $('tips-sub').textContent = (owedSats ? `${sats(owedSats)} sats at today's price · ` : '') +
+    `All-time tips ${money(allTips)} · paid out ${money(paidOut)}` +
     (last ? ` · last ${when(last.time)}` : '') +
     (diff < 0 ? `. Payouts are ${money(-diff)} more than the tips taken: ` +
       'delete the wrong one under Tip payouts.' : '');
@@ -313,6 +300,7 @@ function render(d) {
   renderPayouts(payouts);
   payCfg = d.balance.pay || null;
   $('pay-btn').hidden = !payCfg;
+  $('tips-send').hidden = !(payCfg && owedSats);
 
   const sw = d.balance.sweep;
   if (!sw) {
@@ -388,6 +376,9 @@ $('more').addEventListener('click', () => { shown += PAGE; renderRows(); });
 // --- tip payouts ------------------------------------------------------------
 
 let owed = 0;
+// What the tips owed are worth in sats now, rounded up; 0 with no price.
+const owedInSats = (price = data?.btc_price) => owed > 0 && price
+  ? Math.ceil(owed / price * 1e8) : 0;
 
 function renderPayouts(list) {
   $('payouts').hidden = list.length === 0;
@@ -429,43 +420,19 @@ async function post(path, body) {
   return j;
 }
 
-$('tips-pay').addEventListener('click', () => {
-  $('po-amount-label').textContent = `Amount paid to staff, in ${currency} (not sats)`;
-  $('po-amount').value = owed > 0 ? owed.toFixed(2) : '';
-  $('po-amount').max = owed.toFixed(2);
-  $('po-note').value = '';
-  $('po-err').textContent = owed > 0 ? '' : 'No tips are owed right now.';
-  $('po-save').disabled = !(owed > 0);
-  $('po-dialog').showModal();
-});
-$('po-cancel').addEventListener('click', () => $('po-dialog').close());
-$('po-save').addEventListener('click', async () => {
-  const cents = Math.round(Number($('po-amount').value) * 100);
-  if (!(cents > 0)) { $('po-err').textContent = 'Enter the amount you paid.'; return; }
-  if (cents > Math.round(owed * 100)) {
-    $('po-err').textContent = `Only ${money(owed)} of tips is owed.`;
-    return;
-  }
-  $('po-save').disabled = true;
-  try {
-    await post('/api/tips/payout', { cents, method: $('po-method').value,
-      note: $('po-note').value });
-    $('po-dialog').close();
-    load();
-  } catch (e) {
-    $('po-err').textContent = e.message;
-  } finally {
-    $('po-save').disabled = false;
-  }
-});
-
 // --- paying invoices -----------------------------------------------------------
 
 // The dialog goes: paste (step 1) → check amount and fee (step 2) → result
 // (step 3). spark-helper enforces the limits; this only shows them.
+// From "Pay tips" the dialog first shows the sats to ask staff for, and the
+// payment clears the tips it covers; from "Pay invoice" it's a plain payment.
 let payCfg = null, quote = null, payBusy = false, payStep = 1;
+let tipAsk = 0, tipCents = 0; // sats asked for, and cents the payment clears
 const fiatOf = s => data?.btc_price ? money(s / 1e8 * data.btc_price) : '';
 const withFiat = s => sats(s) + ' sats' + (fiatOf(s) ? ' · ' + fiatOf(s) : '');
+
+// Spark to Spark costs nothing; fee_sat is only the Lightning fallback's cap.
+const payTotal = () => quote.amount_sat + (quote.spark_direct ? 0 : quote.fee_sat);
 
 function payShow(step) {
   payStep = step;
@@ -473,7 +440,7 @@ function payShow(step) {
   $('pay-err').textContent = '';
   $('pay-cancel').hidden = step === 3;
   $('pay-go').textContent = step === 1 ? 'Check'
-    : step === 2 ? 'Pay ' + (fiatOf(quote.amount_sat + quote.fee_sat) || sats(quote.amount_sat) + ' sats')
+    : step === 2 ? 'Pay ' + (fiatOf(payTotal()) || sats(payTotal()) + ' sats')
     : 'Done';
 }
 
@@ -484,8 +451,16 @@ function payResult(cls, title, detail) {
   $('pay-detail').textContent = detail || '';
 }
 
-$('pay-btn').addEventListener('click', () => {
+function payOpen(tips) {
   quote = null;
+  tipAsk = tips ? owedInSats() : 0;
+  $('pay-title').textContent = tips ? 'Pay tips' : 'Pay a Lightning invoice';
+  $('pay-ask').hidden = !tips;
+  if (tips) {
+    $('pay-ask-sats').textContent = sats(tipAsk) + ' sats';
+    $('pay-ask-fiat').textContent = money(owed) + ' of tips owed';
+    $('pay-ask-copy').textContent = 'Copy amount';
+  }
   $('pay-inv').value = '';
   if (payCfg) {
     const left = Math.max(0, payCfg.daily_sat - payCfg.used_24h_sat);
@@ -494,11 +469,18 @@ $('pay-btn').addEventListener('click', () => {
   }
   payShow(1);
   $('pay-dialog').showModal();
-  $('pay-inv').focus();
+  if (!tips) $('pay-inv').focus();
+}
+$('pay-btn').addEventListener('click', () => payOpen(false));
+$('tips-send').addEventListener('click', () => payOpen(true));
+$('pay-ask-copy').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(String(tipAsk));
+    $('pay-ask-copy').textContent = 'Copied ✓';
+  } catch { $('pay-ask-copy').textContent = String(tipAsk); }
 });
 $('pay-cancel').addEventListener('click', () => { if (!payBusy) $('pay-dialog').close(); });
 $('pay-dialog').addEventListener('cancel', e => { if (payBusy) e.preventDefault(); });
-$('pay-tip').addEventListener('change', () => { $('pay-tip-amt').disabled = !$('pay-tip').checked; });
 
 $('pay-go').addEventListener('click', async () => {
   if (payBusy) return;
@@ -531,30 +513,42 @@ async function payCheck() {
   $('pay-fee').textContent = quote.spark_direct
     ? `none: Spark to Spark (${sats(quote.fee_sat)} only if it falls back to Lightning)`
     : sats(quote.fee_sat) + ' sats';
-  $('pay-total').textContent = withFiat(quote.amount_sat + (quote.spark_direct ? 0 : quote.fee_sat));
+  $('pay-total').textContent = withFiat(payTotal());
   $('pay-memo').textContent = quote.memo || '(none)';
-  const price = data?.btc_price || 0;
-  // Record at most what's owed; with nothing owed, the box starts unticked.
-  const worth = price ? quote.amount_sat / 1e8 * price : owed;
-  $('pay-tip-amt').value = owed > 0 ? Math.min(worth, owed).toFixed(2) : '';
-  $('pay-tip-amt').max = owed.toFixed(2);
-  $('pay-tip').checked = owed > 0;
-  $('pay-tip').disabled = !(owed > 0);
-  $('pay-tip-label').textContent = owed > 0
-    ? `Record as tips paid to staff (${money(owed)} owed), in ${currency}:`
-    : 'No tips owed, so this isn\u2019t recorded as a tip payout.';
-  $('pay-tip-amt').disabled = !(owed > 0);
+  // Tips: an invoice for the sats asked (give or take 2%) clears all of the
+  // tips owed; a smaller one clears its share; a bigger one is refused.
+  tipCents = 0;
+  if (tipAsk) {
+    const owedCents = Math.round(owed * 100);
+    if (quote.amount_sat > tipAsk * 1.02) {
+      quote = null;
+      throw new Error(`That invoice is for more than the ${sats(tipAsk)} sats of tips owed. ` +
+        'Ask for a new one, or use Pay invoice instead.');
+    }
+    tipCents = quote.amount_sat >= tipAsk * 0.98 ? owedCents
+      : Math.min(owedCents, Math.round(quote.amount_sat / tipAsk * owedCents));
+    $('pay-tipnote').textContent = tipCents === owedCents
+      ? `Clears all ${money(owed)} of tips owed.`
+      : `Clears ${money(tipCents / 100)} of the ${money(owed)} tips owed.`;
+  }
+  $('pay-tipnote').hidden = !tipAsk;
   payShow(2);
 }
 
+// clearTips records a tips payment as a payout; it returns a line for the
+// result screen.
+async function clearTips() {
+  if (!(tipCents > 0)) return '';
+  try {
+    const note = (quote.memo ? quote.memo + ' · ' : '') + sats(quote.amount_sat) + ' sats';
+    await post('/api/tips/payout', { cents: tipCents, method: 'lightning', note });
+    return ` ${money(tipCents / 100)} of tips cleared.`;
+  } catch (e) {
+    return ` Couldn't clear the tips: ${e.message}.`;
+  }
+}
+
 async function paySend() {
-  const tipCents = $('pay-tip').checked ? Math.round(Number($('pay-tip-amt').value) * 100) : 0;
-  if (tipCents > Math.round(owed * 100)) {
-    throw new Error(`Only ${money(owed)} of tips is owed.`);
-  }
-  if ($('pay-tip').checked && !(tipCents > 0)) {
-    throw new Error('Enter the tip amount to record, or untick the box.');
-  }
   $('pay-go').textContent = 'Paying…';
   $('pay-cancel').hidden = true;
   let r;
@@ -573,23 +567,17 @@ async function paySend() {
     const fee = r.fee_sat === 0 ? 'Spark to Spark, no fee'
       : r.fee_sat ? `fee ${sats(r.fee_sat)} sats`
       : `fee up to ${sats(quote.fee_sat)} sats (the payments list shows the exact fee)`;
-    let detail = `${withFiat(quote.amount_sat)} sent, ${fee}.`;
-    if (tipCents > 0) {
-      try {
-        const note = (quote.memo ? quote.memo + ' · ' : '') + sats(quote.amount_sat) + ' sats';
-        await post('/api/tips/payout', { cents: tipCents, method: 'lightning', note });
-        detail += ` Recorded ${money(tipCents / 100)} as tips paid.`;
-      } catch (e) {
-        detail += ` Couldn't record the tip payout (${e.message}): use Mark tips paid.`;
-      }
-    }
-    payResult('ok', 'Paid ✓', detail);
+    payResult('ok', 'Paid ✓', `${withFiat(quote.amount_sat)} sent, ${fee}.` + await clearTips());
   } else if (r.status === 'failed') {
     payResult('bad', 'Payment failed', 'Nothing was sent. Ask for a new invoice and try again.');
   } else if (r.status === 'pending') {
+    // Clear the tips now so they aren't paid twice; if this payment fails
+    // after all, its payout can be deleted under Tip payouts.
+    const cleared = await clearTips();
     payResult('', 'Still going through',
       'Check the payments list in a minute. Don’t pay the same amount again with a new invoice yet.' +
-      (tipCents > 0 ? ' Record the tip payout with Mark tips paid once it shows as Done.' : ''));
+      cleared + (cleared && tipCents > 0
+        ? ' If it fails, delete that payout under Tip payouts.' : ''));
   } else {
     // "error": unclear whether it went out. Paying the same invoice again is
     // safe: it reuses the same transfer, so it can't pay twice.

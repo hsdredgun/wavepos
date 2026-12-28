@@ -33,7 +33,7 @@ you pay Lightning invoices.
   payment history with CSV export, tips owed to staff, and the sweep's
   progress.
 - **Pay invoices from the dashboard** (optional), with per-payment and daily
-  limits. Handy for paying staff their tips over Lightning.
+  limits. Pay tips shows the sats to ask staff for, then clears them.
 - **Daily auto-sweep** of the balance to an on-chain address once it's worth
   more than a set amount, with a fee cap.
 - **Two keys**: the shop key opens the till only; the owner key opens
@@ -218,8 +218,8 @@ systemctl daemon-reload && systemctl restart spark-helper
 ```
 
 A **Pay invoice** button then appears on the dashboard's Balance tile. Paste
-an invoice, check the amount, fee and description, and confirm. It can also
-record the payment as tips paid to staff.
+an invoice, check the amount, fee and description, and confirm. The Tips
+tile gets a **Pay tips** button too (see [Tips](#tips)).
 
 | Variable | Default | |
 |---|---|---|
@@ -270,9 +270,14 @@ sweep and pay ones above.
 
 Each invoice memo ends with the sale and the tip, for example
 `40.00 AUD + tip 5.00 AUD`. The dashboard adds the tips up and subtracts
-every payout you record with **Mark tips paid** (cash, Lightning or other),
-or that a dashboard payment recorded for you. What's left is **Tips owed to
-staff**. A tip can't be more than the sale (or 20.00 on small sales), so a
+every payout. What's left is **Tips owed to staff**, in your currency and in
+sats at today's price.
+
+To pay them, tap **Pay tips**: the dashboard shows the sats to ask your staff
+for. They send you an invoice for that amount, you paste it, confirm, and the
+tips are cleared. A smaller invoice clears its share; a bigger one is refused.
+
+A tip can't be more than the sale (or 20.00 on small sales), so a
 slip of the finger can't charge a customer double.
 
 ## Troubleshooting
